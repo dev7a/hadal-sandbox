@@ -1,0 +1,17 @@
+[package]
+name = "hadal-sandbox-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+monty = "=1.7.0"
+monty-types = "=1.7.0"
+# exit-code: allocations past the hard limit exit with code 65 instead of abort().
+monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
+
+[features]
+# Test-only switches (--no-sandbox, --profile, --no-warm, --max-memory, --hard-memory).
+# Never enabled in shipped builds.
+testflags = []

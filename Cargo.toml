@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "crates/hadal-sandbox",
+    "crates/hadal-sandbox-js",
+    "crates/hadal-sandbox-py",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+debug = false

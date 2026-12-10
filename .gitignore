@@ -1,0 +1,6 @@
+/target
+/target-test
+/out
+/results
+/.build_logs
+.DS_Store

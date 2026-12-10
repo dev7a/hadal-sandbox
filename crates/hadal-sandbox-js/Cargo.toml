@@ -1,0 +1,10 @@
+[package]
+name = "hadal-sandbox-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Test-only switches (--no-sandbox, --profile, --no-rearm). Never enabled in shipped builds.
+testflags = []

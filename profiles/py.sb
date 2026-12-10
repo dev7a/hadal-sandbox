@@ -1,0 +1,34 @@
+(version 1)
+(deny default)
+;; hadal-sandbox-py (Monty Python worker), derived on macOS 27.2 (Apple Silicon).
+;; See profiles/README.md for allowlist rationale and residual channels.
+;;
+;; No files are readable: Monty uses a fixed UTC timezone and reads no OS data.
+;; Explicitly deny all 64 non-syscall operations that `(deny default)` leaves
+;; allowed on macOS 27.2, plus wildcard forms whose base names differ.
+(deny asr-parser-enter coalition-info consume-extension darwin-notification-post dynamic-code-generation exception-entitlement file-clone file-graft
+ file-link file-lock file-map-executable file-test-existence file-ungraft fs-info fs-quota* fs-quota-get fs-quota-off fs-quota-on fs-quota-set*
+ fs-quota-set-limits fs-quota-set-usage fs-quota-stat fs-quota-sync fs-snapshot-mount iokit-get-properties iokit-open-service isp-command-send
+ mach-bootstrap mach-cross-domain-lookup mach-derive-port mach-task-exception-port-set mach-task-special-port* mach-task-special-port-get
+ mach-task-special-port-set necp-client-open nvram* nvram-delete nvram-get nvram-set process-codesigning process-exec-update-label process-info*
+ process-info-codesignature process-info-dirtycontrol process-info-ledger process-info-listpids process-info-pidfdinfo process-info-pidfileportinfo
+ process-info-pidinfo process-info-rusage process-info-sandbox-container process-info-setcontrol process-iopolicy* process-iopolicy-get
+ process-iopolicy-set sandbox-check socket-ioctl socket-option-get socket-option-set system-fcntl system-mac-syscall system-memorystatus-control
+ system-necp-client-action system-privilege)
+(deny process-codesigning* socket-option*)
+;; Self-only code-signing query for the worker's hardened-runtime self-check.
+(allow process-info-codesignature (target self))
+(allow process-codesigning (target self))
+;; Self-check's getpwuid(0) probes launchd for opendirectoryd: denied silently.
+(deny mach-lookup (with no-report) (global-name "com.apple.system.opendirectoryd.libinfo"))
+;; Syscall, MIG, and Mach trap allowlists (macOS 27.2, MallocLargeCache=0).
+;; Self-check probes and libinfo's internal getpwuid calls are denied silently.
+(deny syscall-unix)
+(allow syscall-unix (syscall-number SYS_read SYS_write SYS_sigaltstack SYS_munmap SYS_madvise SYS_poll SYS_thread_selfusage SYS_getentropy))
+(deny syscall-unix (with no-report) (syscall-number SYS_socket SYS_fsgetpath SYS_getppid SYS___mac_syscall SYS_open SYS_open_nocancel SYS_stat64 SYS_geteuid SYS_getrlimit))
+(deny syscall-mig)
+(allow syscall-mig (kernel-mig-routine mach_vm_reallocate))
+(deny syscall-mig (with no-report) (kernel-mig-routine mach_port_names))
+(deny syscall-mach)
+(allow syscall-mach (machtrap-number MSC__kernelrpc_mach_vm_deallocate_trap MSC__kernelrpc_mach_vm_map_trap MSC_mach_msg2_trap))
+(deny syscall-mach (with no-report) (machtrap-number MSC_pid_for_task))
