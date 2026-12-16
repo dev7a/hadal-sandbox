@@ -90,6 +90,90 @@ Outputs written to `out/` (gitignored):
 
 `build_sign.sh` aborts before signing if any crate warns, if any binary embeds `$HOME/`, or if a worker does not embed its Seatbelt profile verbatim exactly once.
 
+## Embedding in Another Project
+
+Consumers (such as `hadal`) can depend on `hadal-sandbox` purely from source — with no prebuilt binary dependencies — by pulling the host library crate via Cargo and building/signing the two worker executables from that same pinned checkout.
+
+### 1. Add the library dependency
+
+```toml
+[dependencies]
+hadal-sandbox = { git = "https://github.com/dev7a/hadal-sandbox.git", tag = "v0.1.0" }
+```
+
+For private GitHub repositories, enable `net.git-fetch-with-cli = true` in `.cargo/config.toml` so Cargo reuses your existing `gh` / Git credentials.
+
+### 2. Locate the pinned checkout from `cargo metadata`
+
+Cargo clones the entire `hadal-sandbox` repository (including `crates/hadal-sandbox-{js,py}`, `profiles/`, and its `Cargo.lock`) into its git checkout cache. Resolve the workspace root from `cargo metadata` — and **never build directly into that checkout directory** (always pass `--target-dir` and `--out-dir` outside it):
+
+```bash
+SANDBOX_ROOT=$(cargo metadata --format-version 1 \
+  | /usr/bin/python3 -I -c '
+import json, os, sys
+meta = json.load(sys.stdin)
+pkg = next(p for p in meta["packages"] if p["name"] == "hadal-sandbox")
+print(os.path.dirname(os.path.dirname(os.path.dirname(pkg["manifest_path"]))))
+')
+```
+
+### 3. Build and sign the worker binaries
+
+Run worker compilation and signing from your host project's `xtask`, `Makefile`, or packaging script (not inside `build.rs`, so `cargo check` stays fast and dev vs. release signing stays under host control).
+
+**Recommended — reuse `build_sign.sh --workers-only`** (keeps zero-warning, 1× embedded-profile, `$HOME/`-leak, and strict `codesign --verify` checks without writing into `$SANDBOX_ROOT` or wiping `--out-dir`):
+
+```bash
+# Local / dev build -> target/release/hadal-sandbox-{js,py}-adhoc-hr
+"$SANDBOX_ROOT/build_sign.sh" \
+  --workers-only --adhoc \
+  --target-dir target/hadal-sandbox-workers \
+  --out-dir target/release
+
+# Distribution / notarized build -> target/release/hadal-sandbox-{js,py}-devid
+"$SANDBOX_ROOT/build_sign.sh" \
+  --workers-only --timestamp \
+  --target-dir target/hadal-sandbox-workers \
+  --out-dir target/release
+```
+
+Useful optional flags with `--workers-only`:
+- `--toolchain default` (or `--toolchain <channel>`) to build with the host project's Rust toolchain instead of the pinned `1.98.1` (requires Rust `1.98+` for `monty = "=1.7.0"`).
+- `--sign-identity <identity>` to select a specific Developer ID Application certificate.
+- `--offline` to enforce offline builds once dependencies are cached.
+
+**Manual recipe (invoking `cargo` and `codesign` directly from an `xtask`):**
+
+```bash
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~" \
+  cargo build --release --locked \
+    --manifest-path "$SANDBOX_ROOT/Cargo.toml" \
+    --target-dir target/hadal-sandbox-workers \
+    -p hadal-sandbox-js -p hadal-sandbox-py
+
+# Copy onto fresh inodes (rm before cp avoids macOS Apple Silicon CS vnode-cache kills)
+for w in js py; do
+  dst="target/release/hadal-sandbox-${w}-adhoc-hr"
+  rm -f "$dst"
+  cp "target/hadal-sandbox-workers/release/hadal-sandbox-${w}" "$dst"
+  codesign -f -s - -o runtime "$dst"
+done
+
+# For Developer ID distribution (replace -adhoc-hr with -devid):
+# codesign -f -s "Developer ID Application: ..." -o runtime --timestamp "$dst"
+```
+
+### Consumer build and runtime requirements
+
+- **Do not pass `--offline` on a cold cache:** Resolving the `hadal-sandbox` host crate only fetches `serde` and `serde_json`, not `hadal-sandbox-py`'s `monty = "=1.7.0"` dependencies. Keep `--locked` (honors `$SANDBOX_ROOT/Cargo.lock`), and only pass `--offline` after `cargo fetch --locked --manifest-path "$SANDBOX_ROOT/Cargo.toml"` (note `--workers-only` omits `--offline` unless `--offline` is explicitly given).
+- **Hardened Runtime with no entitlements:** Sign workers with `-o runtime` and **no entitlements** — never grant `com.apple.security.cs.allow-jit` or `allow-unsigned-executable-memory`, because `CS_RUNTIME` without JIT exemptions blocks anonymous `R-X` pages. Plain linker-signed workers fail self-check with exit `72`.
+- **Keep `testflags` off:** Never enable `--features testflags` on shipped worker binaries.
+- **Locating workers at runtime:**
+  - `Sandbox::discover()` looks next to `std::env::current_exe()` for `hadal-sandbox-{js,py}-devid`, falling back to `hadal-sandbox-{js,py}-adhoc-hr`.
+  - `Sandbox::from_dir(dir)` runs the same lookup in a custom directory (for example, `Contents/Helpers/` inside a `.app` bundle).
+  - `Sandbox::new(js_worker, py_worker)` accepts explicit binary paths directly.
+- **Verify after packaging or OS updates:** Call `sb.canary(Engine::JavaScript, &CanaryOptions::default())` and `sb.canary(Engine::Python, &CanaryOptions::default())` outside any enclosing Seatbelt sandbox (or wrap your verification command in `out/nocrash` to suppress `.ips` reports from expected limit tests).
+
 ## CLI and Canary
 
 ```bash
