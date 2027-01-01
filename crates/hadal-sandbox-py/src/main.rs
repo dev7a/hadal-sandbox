@@ -20,7 +20,7 @@
 //! - `71`: `sandbox_init` failed or process was already sandboxed
 //! - `72`: post-sandbox self-check failed
 //! - `73`: `setrlimit` failed or `RLIMIT_STACK < 4 MiB`
-//! - `74`: stdin closed early or program > 256 KiB
+//! - `74`: stdin closed early, malformed frame, or input exceeds code (256 KiB) / files (4 MiB) / v2 frame limit
 //! - `75`: wall-clock hard deadline exceeded
 //!
 //! ## Concurrency & Seatbelt hygiene
@@ -49,10 +49,11 @@ use std::time::{Duration, Instant};
 use monty::{MontyRun, RunProgress};
 use monty_types::unstable::{ClassEq, MontyGraph, MontyNode, NodeId, graph_parts};
 use monty_types::{
-    AssertMessageAnnotations, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, FormatComplex, FormatFloat,
-    MontyException, MontyObject, NameLookupResult, OsFunctionCall, OsPolicy, PrintWriter, PrintWriterCallback,
-    ProcessTime, RandomStart, ResourceLimits, ResourceTracker, SandboxTimeZone, SleepMode, StringRepr,
-    bytes_repr_fmt, format::format_offset_timedelta_repr, string_repr_fmt,
+    AssertMessageAnnotations, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult,
+    FormatComplex, FormatFloat, MontyException, MontyObject, NameLookupResult, OsFunctionCall,
+    OsPolicy, PrintWriter, PrintWriterCallback, ProcessTime, RandomStart, ResourceLimits,
+    ResourceTracker, SandboxTimeZone, SleepMode, StringRepr, bytes_repr_fmt,
+    format::format_offset_timedelta_repr, string_repr_fmt,
 };
 
 #[global_allocator]
@@ -61,6 +62,9 @@ static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 const PROFILE: &str = include_str!("../../../profiles/py.sb");
 
 const MAX_PROGRAM: usize = 256 * 1024;
+const MAX_FILES_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAME_V2: usize = MAX_PROGRAM + MAX_FILES_BYTES + 4096;
+const FRAME_V2_MAGIC: u32 = u32::from_le_bytes(*b"HSB2");
 const OUT_CAP: usize = 64 * 1024;
 const SCRIPT: &str = "program.py";
 const TIME_LIMIT: &str = r#"{"ok":false,"error":"time limit exceeded"}"#;
@@ -114,7 +118,13 @@ unsafe extern "C" {
     fn getpwuid(uid: u32) -> *mut c_void;
     fn getppid() -> c_int;
     fn pid_for_task(task: u32, pid: *mut c_int) -> c_int;
-    fn mach_port_names(task: u32, names: *mut *mut u32, nn: *mut u32, types: *mut *mut u32, nt: *mut u32) -> c_int;
+    fn mach_port_names(
+        task: u32,
+        names: *mut *mut u32,
+        nn: *mut u32,
+        types: *mut *mut u32,
+        nt: *mut u32,
+    ) -> c_int;
     static mach_task_self_: u32;
 }
 
@@ -228,11 +238,19 @@ unsafe impl Sync for SharedConsole {}
 
 static CONSOLE: SharedConsole = SharedConsole {
     lock: AtomicBool::new(false),
-    text: UnsafeCell::new(ConsoleText { buf: String::new(), units: 0, truncated: false }),
+    text: UnsafeCell::new(ConsoleText {
+        buf: String::new(),
+        units: 0,
+        truncated: false,
+    }),
 };
 
 fn lock_console() -> &'static mut ConsoleText {
-    while CONSOLE.lock.compare_exchange_weak(false, true, SeqCst, Relaxed).is_err() {
+    while CONSOLE
+        .lock
+        .compare_exchange_weak(false, true, SeqCst, Relaxed)
+        .is_err()
+    {
         std::hint::spin_loop();
     }
     unsafe { &mut *CONSOLE.text.get() }
@@ -288,7 +306,14 @@ struct Console {
 impl Console {
     fn new() -> Console {
         let now = Instant::now();
-        Console { armed: false, soft_at: now, cpu_start: 0, budget_ns: 0, sample_every: CPU_SAMPLE_MAX, last_sample: now }
+        Console {
+            armed: false,
+            soft_at: now,
+            cpu_start: 0,
+            budget_ns: 0,
+            sample_every: CPU_SAMPLE_MAX,
+            last_sample: now,
+        }
     }
 
     fn check_time(&mut self) {
@@ -371,7 +396,14 @@ impl LineOut {
                 b'\r' => b"\\r",
                 b'\t' => b"\\t",
                 c if c < 0x20 => {
-                    esc = [b'\\', b'u', b'0', b'0', HEX[(c >> 4) as usize], HEX[(c & 15) as usize]];
+                    esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(c >> 4) as usize],
+                        HEX[(c & 15) as usize],
+                    ];
                     &esc
                 }
                 _ => continue,
@@ -394,14 +426,17 @@ impl fmt::Write for LineOut {
 
 fn write_line(result: &str, timed_out: bool) -> ! {
     let con = lock_console();
-    let mut o = LineOut { buf: [0; 8192], n: 0 };
+    let mut o = LineOut {
+        buf: [0; 8192],
+        n: 0,
+    };
     o.put(b"{\"result\":");
     o.put(result.as_bytes());
     o.put(b",\"console\":");
     o.json_str(&con.buf);
-    let _ = write!(
+    let _ = writeln!(
         o,
-        ",\"console_truncated\":{},\"timed_out\":{timed_out},\"callbacks\":{},\"t_us\":{{\"engine\":{},\"sandbox\":{},\"read\":{},\"eval\":{}}}}}\n",
+        ",\"console_truncated\":{},\"timed_out\":{timed_out},\"callbacks\":{},\"t_us\":{{\"engine\":{},\"sandbox\":{},\"read\":{},\"eval\":{}}}}}",
         con.truncated,
         SAMPLES.load(Relaxed),
         T_ENGINE.load(Relaxed),
@@ -432,7 +467,11 @@ struct Capped {
 
 impl Capped {
     fn new() -> Capped {
-        Capped { s: String::new(), units: 0, cut: false }
+        Capped {
+            s: String::new(),
+            units: 0,
+            cut: false,
+        }
     }
 
     fn cut_to(&mut self, limit: usize) {
@@ -480,7 +519,8 @@ impl From<fmt::Error> for ReprStop {
 }
 
 const INT_DIGITS_ERROR: &str = "ValueError: Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit";
-const NESTED_ERROR: &str = "RecursionError: maximum recursion depth exceeded while getting the repr of an object";
+const NESTED_ERROR: &str =
+    "RecursionError: maximum recursion depth exceeded while getting the repr of an object";
 const DEEPLY_NESTED: &str = "<deeply nested>";
 
 fn bare_name(qualified: &str) -> &str {
@@ -491,7 +531,11 @@ fn tzinfo_repr(w: &mut Capped, offset: i32, name: Option<&str>) -> fmt::Result {
     if offset == 0 && name.is_none() {
         w.write_str(", tzinfo=datetime.timezone.utc")
     } else {
-        write!(w, ", tzinfo=datetime.timezone({}", format_offset_timedelta_repr(offset))?;
+        write!(
+            w,
+            ", tzinfo=datetime.timezone({}",
+            format_offset_timedelta_repr(offset)
+        )?;
         if let Some(name) = name {
             write!(w, ", {}", StringRepr(name))?;
         }
@@ -506,7 +550,9 @@ struct Open<'g> {
 }
 
 fn dataclass_fields<'g>(graph: &'g MontyGraph, node: &MontyNode) -> Option<&'g [String]> {
-    let MontyNode::ClassInstance { class_type, .. } = node else { return None };
+    let MontyNode::ClassInstance { class_type, .. } = node else {
+        return None;
+    };
     match graph.node(*class_type) {
         MontyNode::ClassType(c) if c.is_dataclass => match &c.eq {
             ClassEq::Fields(f) => Some(f.as_slice()),
@@ -523,10 +569,16 @@ fn repr(graph: &MontyGraph, root: NodeId, w: &mut Capped) -> Result<(), ReprStop
         if let Some(id) = next.take() {
             let node = graph.node(id);
             if open_node(graph, node, w)? {
-                stack.push(Open { node, i: 0, fields: dataclass_fields(graph, node) });
+                stack.push(Open {
+                    node,
+                    i: 0,
+                    fields: dataclass_fields(graph, node),
+                });
             }
         }
-        let Some(top) = stack.last_mut() else { return Ok(()) };
+        let Some(top) = stack.last_mut() else {
+            return Ok(());
+        };
         let i = top.i;
         top.i += 1;
         match step(graph, top, i, w)? {
@@ -578,19 +630,29 @@ fn open_node(graph: &MontyGraph, node: &MontyNode, w: &mut Capped) -> Result<boo
     Ok(true)
 }
 
-fn step(graph: &MontyGraph, top: &mut Open<'_>, i: usize, w: &mut Capped) -> Result<Option<NodeId>, ReprStop> {
+fn step(
+    graph: &MontyGraph,
+    top: &mut Open<'_>,
+    i: usize,
+    w: &mut Capped,
+) -> Result<Option<NodeId>, ReprStop> {
     let sep = |w: &mut Capped, k: usize| if k > 0 { w.write_str(", ") } else { Ok(()) };
     let node = top.node;
     if let (Some(f), MontyNode::ClassInstance { attrs, .. }) = (top.fields, node) {
         if i == f.len() {
             return Ok(None);
         }
-        if !(i < attrs.len() && matches!(graph.node(attrs[i].0), MontyNode::String(k) if *k == f[i])) {
+        if !(i < attrs.len()
+            && matches!(graph.node(attrs[i].0), MontyNode::String(k) if *k == f[i]))
+        {
             top.fields = None;
         }
     }
     Ok(match node {
-        MontyNode::List(ids) | MontyNode::Tuple(ids) | MontyNode::Set(ids) | MontyNode::FrozenSet(ids) => {
+        MontyNode::List(ids)
+        | MontyNode::Tuple(ids)
+        | MontyNode::Set(ids)
+        | MontyNode::FrozenSet(ids) => {
             if i < ids.len() {
                 sep(w, i)?;
                 Some(ids[i])
@@ -602,7 +664,7 @@ fn step(graph: &MontyGraph, top: &mut Open<'_>, i: usize, w: &mut Capped) -> Res
             let k = i / 2;
             if k >= pairs.len() {
                 None
-            } else if i % 2 == 0 {
+            } else if i.is_multiple_of(2) {
                 sep(w, k)?;
                 Some(pairs[k].0)
             } else {
@@ -610,7 +672,11 @@ fn step(graph: &MontyGraph, top: &mut Open<'_>, i: usize, w: &mut Capped) -> Res
                 Some(pairs[k].1)
             }
         }
-        MontyNode::NamedTuple { field_names, values, .. } => {
+        MontyNode::NamedTuple {
+            field_names,
+            values,
+            ..
+        } => {
             if i < values.len() {
                 sep(w, i)?;
                 w.write_str(field_names.get(i).map_or("?", String::as_str))?;
@@ -641,7 +707,9 @@ fn close_node(node: &MontyNode, w: &mut Capped) -> Result<(), ReprStop> {
     match node {
         MontyNode::List(_) => w.write_char(']')?,
         MontyNode::Tuple(ids) if ids.len() == 1 => w.write_str(",)")?,
-        MontyNode::Tuple(_) | MontyNode::NamedTuple { .. } | MontyNode::ClassInstance { .. } => w.write_char(')')?,
+        MontyNode::Tuple(_) | MontyNode::NamedTuple { .. } | MontyNode::ClassInstance { .. } => {
+            w.write_char(')')?
+        }
         MontyNode::Set(_) | MontyNode::Dict(_) => w.write_char('}')?,
         MontyNode::FrozenSet(_) => w.write_str("})")?,
         _ => {}
@@ -669,12 +737,23 @@ fn leaf_repr(node: &MontyNode, w: &mut Capped) -> Result<(), ReprStop> {
             w.write_str(&s)?;
         }
         MontyNode::Float(v) => write!(w, "{}", FormatFloat(*v))?,
-        MontyNode::Complex(c) => write!(w, "{}", FormatComplex { real: c.real, imag: c.imag })?,
+        MontyNode::Complex(c) => write!(
+            w,
+            "{}",
+            FormatComplex {
+                real: c.real,
+                imag: c.imag
+            }
+        )?,
         MontyNode::String(s) => string_repr_fmt(s, w)?,
         MontyNode::Bytes(b) => bytes_repr_fmt(b, w)?,
         MontyNode::Date(d) => write!(w, "datetime.date({}, {}, {})", d.year, d.month, d.day)?,
         MontyNode::DateTime(d) => {
-            write!(w, "datetime.datetime({}, {}, {}, {}, {}", d.year, d.month, d.day, d.hour, d.minute)?;
+            write!(
+                w,
+                "datetime.datetime({}, {}, {}, {}, {}",
+                d.year, d.month, d.day, d.hour, d.minute
+            )?;
             if d.second != 0 || d.microsecond != 0 {
                 write!(w, ", {}", d.second)?;
             }
@@ -708,7 +787,11 @@ fn leaf_repr(node: &MontyNode, w: &mut Capped) -> Result<(), ReprStop> {
             } else {
                 w.write_str("datetime.timedelta(")?;
                 let mut first = true;
-                for (name, v) in [("days", d.days as i64), ("seconds", d.seconds as i64), ("microseconds", d.microseconds as i64)] {
+                for (name, v) in [
+                    ("days", d.days as i64),
+                    ("seconds", d.seconds as i64),
+                    ("microseconds", d.microseconds as i64),
+                ] {
                     if v != 0 {
                         if !first {
                             w.write_str(", ")?;
@@ -724,7 +807,11 @@ fn leaf_repr(node: &MontyNode, w: &mut Capped) -> Result<(), ReprStop> {
             if tz.offset_seconds == 0 && tz.name.is_none() {
                 w.write_str("datetime.timezone.utc")?;
             } else {
-                write!(w, "datetime.timezone({}", format_offset_timedelta_repr(tz.offset_seconds))?;
+                write!(
+                    w,
+                    "datetime.timezone({}",
+                    format_offset_timedelta_repr(tz.offset_seconds)
+                )?;
                 if let Some(name) = &tz.name {
                     write!(w, ", {}", StringRepr(name))?;
                 }
@@ -760,11 +847,19 @@ fn leaf_repr(node: &MontyNode, w: &mut Capped) -> Result<(), ReprStop> {
 }
 
 fn ok_json(t: &Capped) -> String {
-    format!("{{\"ok\":true,\"result\":{}{}}}", jesc(&t.s), if t.cut { ",\"truncated\":true" } else { "" })
+    format!(
+        "{{\"ok\":true,\"result\":{}{}}}",
+        jesc(&t.s),
+        if t.cut { ",\"truncated\":true" } else { "" }
+    )
 }
 
 fn err_json(t: &Capped) -> String {
-    format!("{{\"ok\":false,\"error\":{}{}}}", jesc(&t.s), if t.cut { ",\"truncated\":true" } else { "" })
+    format!(
+        "{{\"ok\":false,\"error\":{}{}}}",
+        jesc(&t.s),
+        if t.cut { ",\"truncated\":true" } else { "" }
+    )
 }
 
 fn err_text(s: &str) -> String {
@@ -867,7 +962,10 @@ fn os_policy() -> OsPolicy {
 }
 
 fn compile_options() -> CompileOptions {
-    CompileOptions { assert_message_annotations: AssertMessageAnnotations::Off, source_scan_threshold: 0 }
+    CompileOptions {
+        assert_message_annotations: AssertMessageAnnotations::Off,
+        source_scan_threshold: 0,
+    }
 }
 
 fn answer(call: OsFunctionCall) -> ExtFunctionResult {
@@ -878,8 +976,24 @@ fn answer(call: OsFunctionCall) -> ExtFunctionResult {
     }
 }
 
-fn run(src: String, con: &mut Console, limits: Option<(Duration, usize, Instant)>) -> String {
-    let runner = match MontyRun::new(src, SCRIPT, vec![], compile_options()) {
+fn run(
+    src: String,
+    files: Option<Vec<(String, String)>>,
+    con: &mut Console,
+    limits: Option<(Duration, usize, Instant)>,
+) -> String {
+    let (input_names, input_values) = match files {
+        Some(entries) => {
+            let files_dict = MontyObject::dict(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (MontyObject::string(k), MontyObject::string(v))),
+            );
+            (vec!["FILES".to_string()], vec![files_dict])
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let runner = match MontyRun::new(src, SCRIPT, input_names, compile_options()) {
         Ok(r) => r.with_os_policy(os_policy()),
         Err(e) => return compile_error_json(&e),
     };
@@ -895,13 +1009,14 @@ fn run(src: String, con: &mut Console, limits: Option<(Duration, usize, Instant)
         soft_at = Some(at + soft);
     }
     let tracker = ResourceTracker::new(rl);
-    let mut progress = runner.start(vec![], tracker, PrintWriter::Callback(&mut *con));
+    let mut progress = runner.start(input_values, tracker, PrintWriter::Callback(&mut *con));
     loop {
         let p = match progress {
             Ok(p) => p,
             Err(e) => {
                 if e.exc_type() == ExcType::TimeoutError
-                    && e.message().is_some_and(|m| m.starts_with("feed time limit exceeded"))
+                    && e.message()
+                        .is_some_and(|m| m.starts_with("feed time limit exceeded"))
                     && soft_at.is_some_and(|s| Instant::now() + Duration::from_millis(1) >= s)
                 {
                     con.time_limit();
@@ -917,12 +1032,18 @@ fn run(src: String, con: &mut Console, limits: Option<(Duration, usize, Instant)
             }
             RunProgress::NameLookup(n) => {
                 con.check_time();
-                n.resume(NameLookupResult::Undefined, PrintWriter::Callback(&mut *con))
+                n.resume(
+                    NameLookupResult::Undefined,
+                    PrintWriter::Callback(&mut *con),
+                )
             }
             RunProgress::FunctionCall(f) if f.object_id.is_none() => {
                 con.check_time();
                 let name = f.function_name.clone();
-                f.resume(ExtFunctionResult::NotFound(name), PrintWriter::Callback(&mut *con))
+                f.resume(
+                    ExtFunctionResult::NotFound(name),
+                    PrintWriter::Callback(&mut *con),
+                )
             }
             RunProgress::FunctionCall(f) => f.abort(no_host(), PrintWriter::Callback(&mut *con)),
             RunProgress::ResolveFutures(r) => r.abort(no_host(), PrintWriter::Callback(&mut *con)),
@@ -931,7 +1052,10 @@ fn run(src: String, con: &mut Console, limits: Option<(Duration, usize, Instant)
 }
 
 fn no_host() -> MontyException {
-    MontyException::new(ExcType::RuntimeError, Some("no host functions are available".to_string()))
+    MontyException::new(
+        ExcType::RuntimeError,
+        Some("no host functions are available".to_string()),
+    )
 }
 
 const WARM: &[(&str, &str)] = &[
@@ -971,14 +1095,20 @@ const WARM: &[(&str, &str)] = &[
          d",
         r#"{"ok":true,"result":"{'a': [1, 2.5, 'x', None, (1,), {1, 2}, frozenset(), b'b', 1j, 1267650600228229401496703205376], 'b': P(x=1, y='a'), 'q': <__main__.Q object>}"}"#,
     ),
-    ("def f(n):\n    return g(n)\ndef g(n):\n    return 1 / n\nf(0)", r#"{"ok":false,"error":"Traceback (most recent call last):\n"#),
-    ("x = (\n", r#"{"ok":false,"error":"  File \"program.py\", line "#),
+    (
+        "def f(n):\n    return g(n)\ndef g(n):\n    return 1 / n\nf(0)",
+        r#"{"ok":false,"error":"Traceback (most recent call last):\n"#,
+    ),
+    (
+        "x = (\n",
+        r#"{"ok":false,"error":"  File \"program.py\", line "#,
+    ),
 ];
 
 fn warm_up() {
     for (src, want) in WARM {
         let mut con = Console::new();
-        if !run(src.to_string(), &mut con, None).starts_with(want) {
+        if !run(src.to_string(), None, &mut con, None).starts_with(want) {
             die(70);
         }
     }
@@ -1008,6 +1138,9 @@ struct Test {
 
 #[cfg(feature = "testflags")]
 impl Test {
+    fn new() -> Self {
+        Self::default()
+    }
     fn no_sandbox(&self) -> bool {
         self.no_sandbox
     }
@@ -1027,13 +1160,21 @@ impl Test {
         self.hard_mem.unwrap_or(HARD_MEMORY)
     }
     fn take(&mut self, a: &str, val: &mut dyn FnMut() -> String) -> bool {
-        let mib = |v: String| -> usize { v.parse::<usize>().ok().filter(|m| (1..=4096).contains(m)).unwrap_or_else(|| die(64)) << 20 };
+        let mib = |v: String| -> usize {
+            v.parse::<usize>()
+                .ok()
+                .filter(|m| (1..=4096).contains(m))
+                .unwrap_or_else(|| die(64))
+                << 20
+        };
         match a {
             "--no-sandbox" => self.no_sandbox = true,
             "--profile" => match val().as_str() {
                 "final" => self.profile_none = false,
                 "none" => self.profile_none = true,
-                f if f.starts_with('/') => self.profile_text = Some(std::fs::read_to_string(f).unwrap_or_else(|_| die(64))),
+                f if f.starts_with('/') => {
+                    self.profile_text = Some(std::fs::read_to_string(f).unwrap_or_else(|_| die(64)))
+                }
                 _ => die(64),
             },
             "--no-warm" => self.no_warm = true,
@@ -1051,6 +1192,9 @@ struct Test;
 
 #[cfg(not(feature = "testflags"))]
 impl Test {
+    fn new() -> Self {
+        Self
+    }
     fn no_sandbox(&self) -> bool {
         false
     }
@@ -1082,7 +1226,14 @@ fn secs(v: String, lo: f64, hi: f64) -> f64 {
 }
 
 fn parse(args: &[String]) -> Opts {
-    let mut o = Opts { budget: 5.0, slice: 0.25, hard: 6.5, soft: 0.0, cpu: 12, test: Test::default() };
+    let mut o = Opts {
+        budget: 5.0,
+        slice: 0.25,
+        hard: 6.5,
+        soft: 0.0,
+        cpu: 12,
+        test: Test::new(),
+    };
     let mut soft = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1092,7 +1243,13 @@ fn parse(args: &[String]) -> Opts {
             "--slice" => o.slice = secs(val(), 0.001, 60.0),
             "--hard" => o.hard = secs(val(), 0.01, 600.0),
             "--soft-wall" => soft = Some(secs(val(), 0.001, 600.0)),
-            "--cpu" => o.cpu = val().parse().ok().filter(|c| (1..=3600).contains(c)).unwrap_or_else(|| die(64)),
+            "--cpu" => {
+                o.cpu = val()
+                    .parse()
+                    .ok()
+                    .filter(|c| (1..=3600).contains(c))
+                    .unwrap_or_else(|| die(64))
+            }
             a => {
                 if !o.test.take(a, &mut val) {
                     die(64)
@@ -1100,7 +1257,11 @@ fn parse(args: &[String]) -> Opts {
             }
         }
     }
-    o.soft = soft.unwrap_or(if o.hard > 1.0 { o.hard - 0.5 } else { o.hard / 2.0 });
+    o.soft = soft.unwrap_or(if o.hard > 1.0 {
+        o.hard - 0.5
+    } else {
+        o.hard / 2.0
+    });
     if o.soft >= o.hard {
         die(64);
     }
@@ -1109,7 +1270,9 @@ fn parse(args: &[String]) -> Opts {
 
 fn close_inherited_fds() {
     let fds: Vec<c_int> = match std::fs::read_dir("/dev/fd") {
-        Ok(rd) => rd.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect(),
+        Ok(rd) => rd
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .collect(),
         Err(_) => (3..256).collect(),
     };
     for fd in fds {
@@ -1157,17 +1320,22 @@ fn watcher(ready_w: c_int, wake_r: c_int) {
         if now >= deadline {
             die(75)
         }
-        if let Some(s) = soft {
-            if now >= s {
-                soft = None;
-                if claim_line() {
-                    write_line(TIME_LIMIT, true)
-                }
+        if let Some(s) = soft
+            && now >= s
+        {
+            soft = None;
+            if claim_line() {
+                write_line(TIME_LIMIT, true)
             }
         }
         let until = soft.map_or(deadline, |s| s.min(deadline));
-        let ms = (until.saturating_duration_since(now).as_micros() / 1000 + 1).min(i32::MAX as u128) as c_int;
-        let mut p = PollFd { fd: 0, events: 0x1, revents: 0 };
+        let ms = (until.saturating_duration_since(now).as_micros() / 1000 + 1).min(i32::MAX as u128)
+            as c_int;
+        let mut p = PollFd {
+            fd: 0,
+            events: 0x1,
+            revents: 0,
+        };
         let n = unsafe { poll(&mut p, 1, ms) };
         if n == 0 || (n < 0 && errno() == EINTR) {
             continue;
@@ -1205,7 +1373,8 @@ fn self_check(root_fsid: Option<[i32; 2]>) -> bool {
             return false;
         }
         let (mut names, mut nn, mut types, mut nt) = (null_mut(), 0u32, null_mut(), 0u32);
-        if mach_port_names(mach_task_self_, &mut names, &mut nn, &mut types, &mut nt) != KERN_DENIED {
+        if mach_port_names(mach_task_self_, &mut names, &mut nn, &mut types, &mut nt) != KERN_DENIED
+        {
             return false;
         }
         if !matches!(File::open("/private/etc/hosts"), Err(e) if e.raw_os_error() == Some(EPERM)) {
@@ -1223,7 +1392,13 @@ fn self_check(root_fsid: Option<[i32; 2]>) -> bool {
             return false;
         }
         let mut flags: u32 = 0;
-        if csops(getpid(), CS_OPS_STATUS, &mut flags as *mut u32 as *mut c_void, 4) != 0 {
+        if csops(
+            getpid(),
+            CS_OPS_STATUS,
+            &mut flags as *mut u32 as *mut c_void,
+            4,
+        ) != 0
+        {
             return false;
         }
         if flags & CS_REQUIRED != CS_REQUIRED {
@@ -1244,6 +1419,87 @@ extern "C" fn exit_now() {
     die(65)
 }
 
+fn take_u32(cur: &mut &[u8]) -> Option<usize> {
+    let (head, rest) = cur.split_at_checked(4)?;
+    *cur = rest;
+    Some(u32::from_le_bytes(head.try_into().ok()?) as usize)
+}
+
+fn take_bytes<'a>(cur: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    let (head, rest) = cur.split_at_checked(len)?;
+    *cur = rest;
+    Some(head)
+}
+
+fn read_input(stdin: &mut File) -> (Vec<u8>, Option<Vec<(String, String)>>) {
+    let mut head = [0u8; 4];
+    if stdin.read_exact(&mut head).is_err() {
+        die(74);
+    }
+    let first = u32::from_le_bytes(head);
+    if first != FRAME_V2_MAGIC {
+        let n = first as usize;
+        if n > MAX_PROGRAM {
+            die(74);
+        }
+        let mut prog = vec![0u8; n];
+        if stdin.read_exact(&mut prog).is_err() {
+            die(74);
+        }
+        return (prog, None);
+    }
+    let mut plen = [0u8; 4];
+    if stdin.read_exact(&mut plen).is_err() {
+        die(74);
+    }
+    let payload_len = u32::from_le_bytes(plen) as usize;
+    if payload_len > MAX_FRAME_V2 {
+        die(74);
+    }
+    let mut payload = vec![0u8; payload_len];
+    if stdin.read_exact(&mut payload).is_err() {
+        die(74);
+    }
+    let mut cur = payload.as_slice();
+    let code_len = take_u32(&mut cur).unwrap_or_else(|| die(74));
+    if code_len > MAX_PROGRAM {
+        die(74);
+    }
+    let prog = take_bytes(&mut cur, code_len)
+        .unwrap_or_else(|| die(74))
+        .to_vec();
+    let file_count = take_u32(&mut cur).unwrap_or_else(|| die(74));
+    if file_count > cur.len() / 8 {
+        die(74);
+    }
+    let mut files = Vec::with_capacity(file_count);
+    let mut total_file_bytes = 0usize;
+    for _ in 0..file_count {
+        let name_len = take_u32(&mut cur).unwrap_or_else(|| die(74));
+        let name_bytes = take_bytes(&mut cur, name_len).unwrap_or_else(|| die(74));
+        let body_len = take_u32(&mut cur).unwrap_or_else(|| die(74));
+        let body_bytes = take_bytes(&mut cur, body_len).unwrap_or_else(|| die(74));
+        total_file_bytes = total_file_bytes
+            .checked_add(name_len)
+            .and_then(|n| n.checked_add(body_len))
+            .unwrap_or_else(|| die(74));
+        if total_file_bytes > MAX_FILES_BYTES {
+            die(74);
+        }
+        let name = std::str::from_utf8(name_bytes)
+            .unwrap_or_else(|_| die(74))
+            .to_owned();
+        let body = std::str::from_utf8(body_bytes)
+            .unwrap_or_else(|_| die(74))
+            .to_owned();
+        files.push((name, body));
+    }
+    if !cur.is_empty() {
+        die(74);
+    }
+    (prog, Some(files))
+}
+
 fn decode(prog: Vec<u8>) -> Result<String, String> {
     match String::from_utf8(prog) {
         Ok(mut s) => {
@@ -1254,7 +1510,9 @@ fn decode(prog: Vec<u8>) -> Result<String, String> {
         }
         Err(e) => {
             let at = e.utf8_error().valid_up_to();
-            Err(err_text(&format!("SyntaxError: the program is not valid UTF-8 (invalid byte at offset {at})")))
+            Err(err_text(&format!(
+                "SyntaxError: the program is not valid UTF-8 (invalid byte at offset {at})"
+            )))
         }
     }
 }
@@ -1264,7 +1522,9 @@ fn decode(prog: Vec<u8>) -> Result<String, String> {
 fn main() {
     std::panic::set_hook(Box::new(|_| die(70)));
     let _ = T0.set(Instant::now());
-    let args: Vec<String> = std::env::args_os().map(|a| a.into_string().unwrap_or_else(|_| die(64))).collect();
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.into_string().unwrap_or_else(|_| die(64)))
+        .collect();
     let o = parse(&args[1..]);
     if std::env::var_os("MallocLargeCache").as_deref() != Some(OsStr::new("0")) {
         die(64);
@@ -1278,7 +1538,10 @@ fn main() {
     }
 
     // Mutate environment strictly while single-threaded, before spawning watcher.
-    let strip: Vec<_> = std::env::vars_os().map(|(k, _)| k).filter(|k| k != "TZ").collect();
+    let strip: Vec<_> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| k != "TZ")
+        .collect();
     for k in strip {
         unsafe { std::env::remove_var(k) };
     }
@@ -1311,7 +1574,13 @@ fn main() {
     if o.test.warm() {
         warm_up();
     }
-    console(|c| *c = ConsoleText { buf: String::new(), units: 0, truncated: false });
+    console(|c| {
+        *c = ConsoleText {
+            buf: String::new(),
+            units: 0,
+            truncated: false,
+        }
+    });
 
     // Wait for EOF on ready_r (guarantees watcher started and closed ready_w
     // before sandbox_init), then close ready_r before set_limits.
@@ -1357,18 +1626,7 @@ fn main() {
     T_SANDBOX.store(since_start_us(), Relaxed);
 
     let mut stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
-    let mut len = [0u8; 4];
-    if stdin.read_exact(&mut len).is_err() {
-        die(74);
-    }
-    let n = u32::from_le_bytes(len) as usize;
-    if n > MAX_PROGRAM {
-        die(74);
-    }
-    let mut prog = vec![0u8; n];
-    if stdin.read_exact(&mut prog).is_err() {
-        die(74);
-    }
+    let (prog, files) = read_input(&mut stdin);
     let read_at = Instant::now();
     let mut con = Console::new();
     con.cpu_start = thread_cpu_ns();
@@ -1380,11 +1638,19 @@ fn main() {
     let t0 = *T0.get().unwrap_or_else(|| die(70));
     let after_t0 = |d: Duration| (read_at + d).saturating_duration_since(t0).as_nanos() as u64;
     DEADLINE_NS.store(after_t0(Duration::from_secs_f64(o.hard)), SeqCst);
-    SOFT_NS.store(after_t0(Duration::from_secs_f64(o.soft) + SOFT_WALL_GRACE), SeqCst);
+    SOFT_NS.store(
+        after_t0(Duration::from_secs_f64(o.soft) + SOFT_WALL_GRACE),
+        SeqCst,
+    );
     write_all(wake_w, b"d");
     T_READ.store(since_start_us(), Relaxed);
     let result = match decode(prog) {
-        Ok(src) => run(src, &mut con, Some((Duration::from_secs_f64(o.soft), o.test.soft_mem(), read_at))),
+        Ok(src) => run(
+            src,
+            files,
+            &mut con,
+            Some((Duration::from_secs_f64(o.soft), o.test.soft_mem(), read_at)),
+        ),
         Err(e) => e,
     };
     emit_line(&result, false)

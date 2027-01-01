@@ -1,17 +1,26 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use hadal_sandbox::canary::{
-    CLOSED_OPS, CanaryAttempt, Check, Expectation, JS_CASES, JS_SYSCALLS_ALLOWED, JS_TRAPS_ALLOWED, Limits,
-    PY_CASES, PY_SYSCALLS_ALLOWED, PY_TRAPS_ALLOWED, Shape, canary_check, diff_numbers, parse_monty_memory_error,
-    starved,
+    CLOSED_OPS, CanaryAttempt, Check, Expectation, JS_CASES, JS_SYSCALLS_ALLOWED, JS_TRAPS_ALLOWED,
+    Limits, PY_CASES, PY_SYSCALLS_ALLOWED, PY_TRAPS_ALLOWED, Shape, canary_check, diff_numbers,
+    parse_monty_memory_error, starved,
 };
 use hadal_sandbox::runner::classify_outcome;
-use hadal_sandbox::{Engine, ExitReason, Outcome, RunRecord, TimingsUs, WorkerLine, WorkerResult};
+use hadal_sandbox::{
+    Engine, ExitReason, FRAME_V2_MAGIC, MAX_FILES_BYTES, MAX_FRAME_V2, MAX_PROGRAM, Outcome,
+    ReadinessError, RunRecord, TimingsUs, WorkerLine, WorkerResult, encoded_v2_len,
+    files_total_bytes,
+};
 
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 fn parse_top_level_forms(sb: &str) -> Vec<String> {
@@ -19,7 +28,7 @@ fn parse_top_level_forms(sb: &str) -> Vec<String> {
     let mut chars = sb.chars().peekable();
     while let Some(c) = chars.next() {
         if c == ';' {
-            while let Some(nc) = chars.next() {
+            for nc in chars.by_ref() {
                 if nc == '\n' {
                     break;
                 }
@@ -50,11 +59,12 @@ fn parse_top_level_denies(sb: &str) -> HashSet<String> {
     let mut ops = HashSet::new();
     for form in parse_top_level_forms(sb) {
         let trimmed = form.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("deny") {
-            if rest.starts_with(char::is_whitespace) && !rest.contains('(') {
-                for tok in rest.split_whitespace() {
-                    ops.insert(tok.to_string());
-                }
+        if let Some(rest) = trimmed.strip_prefix("deny")
+            && rest.starts_with(char::is_whitespace)
+            && !rest.contains('(')
+        {
+            for tok in rest.split_whitespace() {
+                ops.insert(tok.to_string());
             }
         }
     }
@@ -67,12 +77,12 @@ fn parse_allowed_ops(sb: &str) -> HashSet<String> {
     let mut ops = HashSet::new();
     for form in parse_top_level_forms(sb) {
         let trimmed = form.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("allow") {
-            if rest.starts_with(char::is_whitespace) {
-                let head = rest.split('(').next().unwrap_or(rest);
-                for tok in head.split_whitespace() {
-                    ops.insert(tok.to_string());
-                }
+        if let Some(rest) = trimmed.strip_prefix("allow")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let head = rest.split('(').next().unwrap_or(rest);
+            for tok in head.split_whitespace() {
+                ops.insert(tok.to_string());
             }
         }
     }
@@ -104,7 +114,10 @@ fn profiles_only_allow_expected_operations_and_zero_writes() {
     .into_iter()
     .collect();
 
-    for (file, expected) in [("profiles/py.sb", expected_py), ("profiles/js.sb", expected_js)] {
+    for (file, expected) in [
+        ("profiles/py.sb", expected_py),
+        ("profiles/js.sb", expected_js),
+    ] {
         let text = std::fs::read_to_string(root.join(file)).expect("read profile");
         let allowed = parse_allowed_ops(&text);
         let allowed_refs: HashSet<&str> = allowed.iter().map(String::as_str).collect();
@@ -120,7 +133,11 @@ fn profiles_only_allow_expected_operations_and_zero_writes() {
 fn profiles_explicitly_deny_all_closed_ops_and_have_no_shadowed_syscalls() {
     let root = workspace_root();
     let closed: HashSet<&str> = CLOSED_OPS.iter().copied().collect();
-    assert_eq!(closed.len(), 67, "CLOSED_OPS must contain 67 unique operation names");
+    assert_eq!(
+        closed.len(),
+        67,
+        "CLOSED_OPS must contain 67 unique operation names"
+    );
 
     for file in ["profiles/js.sb", "profiles/py.sb"] {
         let text = std::fs::read_to_string(root.join(file)).expect("read profile");
@@ -132,8 +149,12 @@ fn profiles_explicitly_deny_all_closed_ops_and_have_no_shadowed_syscalls() {
             );
         }
         // Verify no legacy per-number syscall/MIG deny appears before the blanket deny.
-        let unix_pos = text.find("(deny syscall-unix)").expect("blanket syscall-unix deny");
-        let mig_pos = text.find("(deny syscall-mig)").expect("blanket syscall-mig deny");
+        let unix_pos = text
+            .find("(deny syscall-unix)")
+            .expect("blanket syscall-unix deny");
+        let mig_pos = text
+            .find("(deny syscall-mig)")
+            .expect("blanket syscall-mig deny");
         assert!(
             !text[..unix_pos].contains("(deny syscall-unix "),
             "{file} has dead shadowed syscall-unix rules before (deny syscall-unix)"
@@ -154,7 +175,10 @@ fn canary_tables_are_sorted_and_unique() {
         ("PY_TRAPS_ALLOWED", PY_TRAPS_ALLOWED, 3),
     ] {
         assert_eq!(tbl.len(), expected_len, "{name} length mismatch");
-        assert!(tbl.windows(2).all(|w| w[0] < w[1]), "{name} must be strictly sorted");
+        assert!(
+            tbl.windows(2).all(|w| w[0] < w[1]),
+            "{name} must be strictly sorted"
+        );
     }
 }
 
@@ -185,7 +209,12 @@ fn classify_outcome_covers_all_modes() {
         console_truncated: false,
         timed_out,
         callbacks: 1,
-        t_us: TimingsUs { engine: 1, sandbox: 2, read: 3, eval: 4 },
+        t_us: TimingsUs {
+            engine: 1,
+            sandbox: 2,
+            read: 3,
+            eval: 4,
+        },
     };
 
     // Normal ok & error
@@ -215,36 +244,64 @@ fn classify_outcome_covers_all_modes() {
     let mut r = RunRecord::new("spawn");
     r.line = Some(make_line(true, false));
     r.exit_code = Some(74);
-    assert_eq!(classify_outcome(&r, Engine::JavaScript), Outcome::InputClosed);
+    assert_eq!(
+        classify_outcome(&r, Engine::JavaScript),
+        Outcome::InputClosed
+    );
 
     // Line overflow takes priority over everything except too_large / launch_failed.
     let mut r = RunRecord::new("spawn");
     r.line_overflow = true;
     r.killed_by_host = true;
-    assert_eq!(classify_outcome(&r, Engine::JavaScript), Outcome::LineOverflow);
+    assert_eq!(
+        classify_outcome(&r, Engine::JavaScript),
+        Outcome::LineOverflow
+    );
 
     // Jetsam memory limit (ns 1 code 7)
     let mut r = RunRecord::new("spawn");
     r.signal = Some(9);
-    r.reason = Some(ExitReason { ns: 1, code: 7, flags: 2 });
-    assert_eq!(classify_outcome(&r, Engine::JavaScript), Outcome::MemoryLimit);
+    r.reason = Some(ExitReason {
+        ns: 1,
+        code: 7,
+        flags: 2,
+    });
+    assert_eq!(
+        classify_outcome(&r, Engine::JavaScript),
+        Outcome::MemoryLimit
+    );
 
     // Engine trap (ns 19)
     let mut r = RunRecord::new("spawn");
     r.signal = Some(9);
-    r.reason = Some(ExitReason { ns: 19, code: 1, flags: 2 });
-    assert_eq!(classify_outcome(&r, Engine::JavaScript), Outcome::EngineTrap);
+    r.reason = Some(ExitReason {
+        ns: 19,
+        code: 1,
+        flags: 2,
+    });
+    assert_eq!(
+        classify_outcome(&r, Engine::JavaScript),
+        Outcome::EngineTrap
+    );
 
     // SIGXCPU -> TimeLimit
     let mut r = RunRecord::new("spawn");
     r.signal = Some(24);
-    r.reason = Some(ExitReason { ns: 2, code: 24, flags: 0 });
+    r.reason = Some(ExitReason {
+        ns: 2,
+        code: 24,
+        flags: 0,
+    });
     assert_eq!(classify_outcome(&r, Engine::Python), Outcome::TimeLimit);
 
     // Crash (SIGABRT/SIGSEGV/SIGTRAP with ns 2)
     let mut r = RunRecord::new("spawn");
     r.signal = Some(11);
-    r.reason = Some(ExitReason { ns: 2, code: 11, flags: 0 });
+    r.reason = Some(ExitReason {
+        ns: 2,
+        code: 11,
+        flags: 0,
+    });
     assert_eq!(classify_outcome(&r, Engine::JavaScript), Outcome::Crash);
 
     // Exit 65 is MemoryLimit ONLY for Python
@@ -278,39 +335,92 @@ fn canary_enforces_js_cpu_budget_and_signaled_exit_reasons() {
     rec.exit_code = Some(0);
     rec.cpu_ms = Some(5900.0);
     rec.line = Some(WorkerLine {
-        result: WorkerResult { ok: false, result: None, error: Some("time limit exceeded".into()), truncated: false },
+        result: WorkerResult {
+            ok: false,
+            result: None,
+            error: Some("time limit exceeded".into()),
+            truncated: false,
+        },
         console: String::new(),
         console_truncated: false,
         timed_out: true,
         callbacks: 10,
-        t_us: TimingsUs { engine: 1, sandbox: 2, read: 3, eval: 4 },
+        t_us: TimingsUs {
+            engine: 1,
+            sandbox: 2,
+            read: 3,
+            eval: 4,
+        },
     });
-    let res = canary_check(js_tl, &CanaryAttempt { rec, shape: Shape::Ok, idle: Some(90.0) });
-    assert!(matches!(res, Check::Fail(ref msg) if msg.contains("CPU budget was not enforced")), "{res:?}");
+    let res = canary_check(
+        js_tl,
+        &CanaryAttempt {
+            rec,
+            shape: Shape::Ok,
+            idle: Some(90.0),
+        },
+    );
+    assert!(
+        matches!(res, Check::Fail(ref msg) if msg.contains("CPU budget was not enforced")),
+        "{res:?}"
+    );
 
     // Signaled case must fail if PROC_PIDEXITREASONBASICINFO returned None (e.g. broken private flavor).
-    let js_jetsam = JS_CASES.iter().find(|c| c.name == "jetsam_exit_reason").unwrap();
+    let js_jetsam = JS_CASES
+        .iter()
+        .find(|c| c.name == "jetsam_exit_reason")
+        .unwrap();
     let mut rec = RunRecord::new("spawn");
     rec.outcome = Outcome::MemoryLimit;
     rec.signal = Some(9);
     rec.reason = None;
-    let res = canary_check(js_jetsam, &CanaryAttempt { rec, shape: Shape::Ok, idle: Some(90.0) });
-    assert!(matches!(res, Check::Fail(ref msg) if msg.contains("exit reason")), "{res:?}");
+    let res = canary_check(
+        js_jetsam,
+        &CanaryAttempt {
+            rec,
+            shape: Shape::Ok,
+            idle: Some(90.0),
+        },
+    );
+    assert!(
+        matches!(res, Check::Fail(ref msg) if msg.contains("exit reason")),
+        "{res:?}"
+    );
 
     // Verify both JS and Python canaries include a Signaled exit-reason check.
-    assert!(JS_CASES.iter().any(|c| matches!(c.expect, Expectation::Signaled { .. })));
-    assert!(PY_CASES.iter().any(|c| matches!(c.expect, Expectation::Signaled { .. })));
+    assert!(
+        JS_CASES
+            .iter()
+            .any(|c| matches!(c.expect, Expectation::Signaled { .. }))
+    );
+    assert!(
+        PY_CASES
+            .iter()
+            .any(|c| matches!(c.expect, Expectation::Signaled { .. }))
+    );
 }
 
 #[test]
 fn monty_memory_error_parser_is_fail_closed() {
     let lim = 160 << 20;
     assert_eq!(
-        parse_monty_memory_error("MemoryError: memory limit exceeded: 167793221 bytes > 167772160 bytes", lim),
+        parse_monty_memory_error(
+            "MemoryError: memory limit exceeded: 167793221 bytes > 167772160 bytes",
+            lim
+        ),
         Some(167793221)
     );
-    assert_eq!(parse_monty_memory_error("MemoryError: memory limit exceeded: 167793221 bytes > 999 bytes", lim), None);
-    assert_eq!(parse_monty_memory_error("MemoryError: out of memory", lim), None);
+    assert_eq!(
+        parse_monty_memory_error(
+            "MemoryError: memory limit exceeded: 167793221 bytes > 999 bytes",
+            lim
+        ),
+        None
+    );
+    assert_eq!(
+        parse_monty_memory_error("MemoryError: out of memory", lim),
+        None
+    );
 }
 
 #[test]
@@ -323,7 +433,11 @@ fn strict_starvation_rejects_blocked_worker_on_busy_host() {
     rec.reap_ms = Some(9000.0);
     rec.samples = 50;
     rec.runnable_samples = 0; // blocked/deadlocked, never runnable
-    let attempt = CanaryAttempt { rec, shape: Shape::Ok, idle: Some(10.0) }; // host busy (<50% idle)
+    let attempt = CanaryAttempt {
+        rec,
+        shape: Shape::Ok,
+        idle: Some(10.0),
+    }; // host busy (<50% idle)
     // Non-strict (triggers confirmation rerun) accepts busy host; strict (no rerun, e.g. --spare-idle) must reject!
     assert!(starved(&attempt, &lim, false).is_ok());
     assert!(starved(&attempt, &lim, true).is_err());
@@ -336,4 +450,75 @@ fn diff_numbers_reports_extra_and_missing() {
     assert!(msg.contains("allows [99]"));
     assert!(msg.contains("refuses [4]"));
     let _ = Duration::from_secs(1);
+}
+
+#[test]
+fn v2_framing_magic_and_encoded_len_match_budget() {
+    assert_eq!(FRAME_V2_MAGIC, 0x3242_5348);
+    assert_eq!(MAX_PROGRAM, 256 * 1024);
+    assert_eq!(MAX_FILES_BYTES, 4 * 1024 * 1024);
+    assert_eq!(MAX_FRAME_V2, MAX_PROGRAM + MAX_FILES_BYTES + 4096);
+    assert!(FRAME_V2_MAGIC as usize > MAX_PROGRAM);
+    assert!(FRAME_V2_MAGIC as usize > MAX_FRAME_V2);
+
+    let empty = BTreeMap::new();
+    assert_eq!(files_total_bytes(&empty), Some(0));
+    assert_eq!(encoded_v2_len(b"", &empty), Some(8));
+    assert_eq!(encoded_v2_len(b"1 + 1", &empty), Some(13));
+
+    let mut files = BTreeMap::new();
+    files.insert("a.csv".to_string(), "x,y\n1,2\n".to_string());
+    assert_eq!(files_total_bytes(&files), Some(13));
+    // 4 (code_len) + 3 + 4 (file_count) + 4 + 5 + 4 + 8 = 32
+    assert_eq!(encoded_v2_len(b"1+1", &files), Some(32));
+
+    // 32 files totaling 4 MiB (4,194,304 B) plus a full 256 KiB program fit inside MAX_FRAME_V2.
+    let mut full = BTreeMap::new();
+    let mut sum = 0usize;
+    for i in 0..32 {
+        let name = format!("f{i:02}.txt"); // 7 bytes
+        let body_len = (MAX_FILES_BYTES / 32) - name.len();
+        sum += name.len() + body_len;
+        full.insert(name, "x".repeat(body_len));
+    }
+    assert_eq!(sum, MAX_FILES_BYTES);
+    assert_eq!(files_total_bytes(&full), Some(MAX_FILES_BYTES));
+    let full_payload = encoded_v2_len(&vec![b'a'; MAX_PROGRAM], &full).unwrap();
+    assert_eq!(full_payload, 8 + 32 * 8 + MAX_PROGRAM + MAX_FILES_BYTES);
+    assert!(full_payload <= MAX_FRAME_V2);
+    assert_eq!(MAX_FRAME_V2 - full_payload, 4096 - 8 - 32 * 8);
+}
+
+#[test]
+fn readiness_error_display_covers_all_variants() {
+    let variants = [
+        ReadinessError::EnvDirMissing {
+            dir: PathBuf::from("/missing"),
+        },
+        ReadinessError::WorkerMissing {
+            engine: Engine::JavaScript,
+            searched: vec![PathBuf::from("/bin")],
+        },
+        ReadinessError::NotHardenedRuntime {
+            engine: Engine::Python,
+            worker: PathBuf::from("/bin/hadal-sandbox-py"),
+        },
+        ReadinessError::OuterSandbox {
+            engine: Engine::JavaScript,
+            worker: PathBuf::from("/bin/hadal-sandbox-js-adhoc-hr"),
+        },
+        ReadinessError::PolicyViolation {
+            engine: Engine::Python,
+            worker: PathBuf::from("/bin/hadal-sandbox-py-adhoc-hr"),
+            detail: "policy allows file-read-data".into(),
+        },
+        ReadinessError::ProbeFailed {
+            engine: Engine::JavaScript,
+            worker: PathBuf::from("/bin/hadal-sandbox-js-adhoc-hr"),
+            detail: "exit 70".into(),
+        },
+    ];
+    for err in variants {
+        assert!(!err.to_string().is_empty());
+    }
 }

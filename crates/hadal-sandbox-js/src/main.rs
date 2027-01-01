@@ -7,8 +7,12 @@
 //! one RFC 8259 JSON line to stdout.
 //!
 //! ## Wire protocol
-//! - Host writes `[u32 LE byte length][UTF-8 program bytes]` (max 256 KiB) to
-//!   stdin and keeps stdin open until the worker exits.
+//! - Legacy v1: host writes `[u32 LE byte length][UTF-8 program bytes]` (max 256 KiB)
+//!   to stdin and keeps stdin open until the worker exits.
+//! - v2 (`HSB2`): host writes `[u32 LE 0x32425348][u32 LE payload_len <= MAX_FRAME_V2]`
+//!   followed by `[u32 LE code_len <= 256 KiB][code][u32 LE file_count]([u32 LE name_len][name][u32 LE body_len][body])*`
+//!   with total file bytes (`sum(name.len() + body.len())`) `<= 4 MiB`;
+//!   binds frozen null-prototype `globalThis.FILES` before evaluating `code`.
 //! - Worker writes one JSON line to stdout:
 //!   `{"result":{"ok":true,"result":TEXT|null[,"truncated":true]}|{"ok":false,"error":TEXT[,"truncated":true]},"console":TEXT,"console_truncated":BOOL,"timed_out":BOOL,"callbacks":N,"t_us":{"engine":N,"sandbox":N,"read":N,"eval":N}}`
 //! - Closing stdin before the result line is written exits with code 74.
@@ -20,7 +24,7 @@
 //! - `71`: sandbox_init failed or process was already sandboxed
 //! - `72`: post-sandbox self-check failed
 //! - `73`: setrlimit failed
-//! - `74`: stdin closed early or program > 256 KiB
+//! - `74`: stdin closed early, malformed frame, or input exceeds code (256 KiB) / files (4 MiB) / v2 frame limit
 //! - `75`: wall-clock hard deadline exceeded
 //!
 //! ## Self-check scope
@@ -48,6 +52,9 @@ use std::time::{Duration, Instant};
 const PROFILE: &str = include_str!("../../../profiles/js.sb");
 
 const MAX_PROGRAM: usize = 256 * 1024;
+const MAX_FILES_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAME_V2: usize = MAX_PROGRAM + MAX_FILES_BYTES + 4096;
+const FRAME_V2_MAGIC: u32 = u32::from_le_bytes(*b"HSB2");
 /// Maximum result, error, and console length in UTF-16 code units.
 const OUT_CAP: usize = 64 * 1024;
 /// Native backstop for any string crossing from JS into Rust (UTF-16 units).
@@ -70,7 +77,9 @@ const TIME_LIMIT: &str = r#"{"ok":false,"error":"time limit exceeded"}"#;
 //   IsPromise brand check.
 const PRELUDE: &str = r#"(function (emit) {
   'use strict';
-  const S = String, stringify = JSON.stringify, setProto = Object.setPrototypeOf;
+  const S = String, stringify = JSON.stringify, parse = JSON.parse;
+  const setProto = Object.setPrototypeOf, freeze = Object.freeze, create = Object.create;
+  const assign = Object.assign, defineProperty = Object.defineProperty;
   const uncurry = (f) => Function.prototype.call.bind(f);
   const sp = S.prototype;
   const slice = uncurry(sp.slice), charCodeAt = uncurry(sp.charCodeAt), split = uncurry(sp.split);
@@ -140,13 +149,23 @@ const PRELUDE: &str = r#"(function (emit) {
       if (emit(line)) room = -1;
     }
   };
-  globalThis.console = Object.freeze({ log, info: log, warn: log, error: log, debug: log });
+  globalThis.console = freeze({ log, info: log, warn: log, error: log, debug: log });
   const isPromise = (v) => {
     if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return false;
     try { then(v); return true; } catch (e) { return false; }
   };
   return (kind, v) => {
     try {
+      if (kind === 2) {
+        const files = freeze(assign(create(null), parse(v)));
+        defineProperty(globalThis, 'FILES', {
+          value: files,
+          writable: false,
+          enumerable: true,
+          configurable: false,
+        });
+        return '{"ok":true}';
+      }
       let cut = false;
       if (kind === 1) {
         let st;
@@ -222,7 +241,13 @@ unsafe extern "C" {
     fn getpwuid(uid: u32) -> *mut c_void;
     fn getppid() -> c_int;
     fn pid_for_task(task: u32, pid: *mut c_int) -> c_int;
-    fn mach_port_names(task: u32, names: *mut *mut u32, nn: *mut u32, types: *mut *mut u32, nt: *mut u32) -> c_int;
+    fn mach_port_names(
+        task: u32,
+        names: *mut *mut u32,
+        nn: *mut u32,
+        types: *mut *mut u32,
+        nt: *mut u32,
+    ) -> c_int;
     static mach_task_self_: u32;
 }
 
@@ -254,8 +279,7 @@ fn write_all(fd: c_int, mut b: &[u8]) {
     }
 }
 
-fn jesc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
+fn push_jesc(o: &mut String, s: &str) {
     o.push('"');
     for c in s.chars() {
         match c {
@@ -271,6 +295,11 @@ fn jesc(s: &str) -> String {
         }
     }
     o.push('"');
+}
+
+fn jesc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    push_jesc(&mut o, s);
     o
 }
 
@@ -300,6 +329,7 @@ struct Jsc {
     to_str: unsafe extern "C" fn(Ctx, Val, *mut Val) -> JStr,
     make_num: unsafe extern "C" fn(Ctx, f64) -> Val,
     make_bool: unsafe extern "C" fn(Ctx, bool) -> Val,
+    make_str: unsafe extern "C" fn(Ctx, JStr) -> Val,
     protect: unsafe extern "C" fn(Ctx, Val),
     is_string: unsafe extern "C" fn(Ctx, Val) -> bool,
 }
@@ -312,7 +342,11 @@ struct ConsoleBuf {
 
 impl ConsoleBuf {
     const fn new() -> Self {
-        Self { buf: String::new(), units: 0, truncated: false }
+        Self {
+            buf: String::new(),
+            units: 0,
+            truncated: false,
+        }
     }
 
     fn clear(&mut self) {
@@ -326,7 +360,7 @@ impl ConsoleBuf {
             return true;
         }
         let s_units = utf16_len(s);
-        if self.units + s_units + 1 <= OUT_CAP && !prelude_truncated {
+        if self.units + s_units < OUT_CAP && !prelude_truncated {
             self.units += s_units + 1;
             self.buf.push_str(s);
             self.buf.push('\n');
@@ -343,7 +377,7 @@ impl ConsoleBuf {
             self.units += u;
             self.buf.push(c);
         }
-        if !prelude_truncated && self.units + 1 <= OUT_CAP {
+        if !prelude_truncated && self.units < OUT_CAP {
             self.units += 1;
             self.buf.push('\n');
             false
@@ -428,6 +462,7 @@ fn load_jsc() -> Result<(), String> {
             to_str: sym(h, "JSValueToStringCopy")?,
             make_num: sym(h, "JSValueMakeNumber")?,
             make_bool: sym(h, "JSValueMakeBoolean")?,
+            make_str: sym(h, "JSValueMakeString")?,
             protect: sym(h, "JSValueProtect")?,
             is_string: sym(h, "JSValueIsString")?,
         };
@@ -480,7 +515,14 @@ unsafe fn eval(ctx: Ctx, src: &str, url: &CStr) -> Result<Val, Val> {
 
 /// `emit(line[, truncated])` appends a console line and returns `true` once the
 /// console buffer is truncated, allowing the prelude to stop formatting in O(1).
-unsafe extern "C" fn emit_cb(ctx: Ctx, _f: Obj, _t: Obj, argc: usize, argv: *const Val, _e: *mut Val) -> Val {
+unsafe extern "C" fn emit_cb(
+    ctx: Ctx,
+    _f: Obj,
+    _t: Obj,
+    argc: usize,
+    argv: *const Val,
+    _e: *mut Val,
+) -> Val {
     match catch_unwind(AssertUnwindSafe(|| unsafe { emit_body(ctx, argc, argv) })) {
         Ok(v) => v,
         Err(_) => die(70),
@@ -531,20 +573,36 @@ unsafe extern "C" fn should_terminate(_ctx: Ctx, _p: *mut c_void) -> bool {
 unsafe fn terminate_body() -> bool {
     let slice = SLICE_NS.load(Relaxed);
     if !STARTED.load(Relaxed) {
-        unsafe { (jsc().set_limit)(GROUP.load(Relaxed), slice as f64 / 1e9, Some(should_terminate), null_mut()) };
+        unsafe {
+            (jsc().set_limit)(
+                GROUP.load(Relaxed),
+                slice as f64 / 1e9,
+                Some(should_terminate),
+                null_mut(),
+            )
+        };
         return false;
     }
     CALLBACKS.fetch_add(1, Relaxed);
     let budget = BUDGET_NS.load(Relaxed);
     let used = thread_cpu_ns().saturating_sub(START_NS.load(Relaxed));
-    let wall_left = SOFT_NS.load(Relaxed).saturating_sub(wall_ns().saturating_sub(START_WALL_NS.load(Relaxed)));
+    let wall_left = SOFT_NS
+        .load(Relaxed)
+        .saturating_sub(wall_ns().saturating_sub(START_WALL_NS.load(Relaxed)));
     if used >= budget || wall_left == 0 {
         TIMED_OUT.store(true, Relaxed);
         return true;
     }
     if REARM.load(Relaxed) {
         let next = next_limit(slice, budget - used, wall_left);
-        unsafe { (jsc().set_limit)(GROUP.load(Relaxed), next as f64 / 1e9, Some(should_terminate), null_mut()) };
+        unsafe {
+            (jsc().set_limit)(
+                GROUP.load(Relaxed),
+                next as f64 / 1e9,
+                Some(should_terminate),
+                null_mut(),
+            )
+        };
     }
     false
 }
@@ -553,8 +611,60 @@ fn next_limit(slice: u64, budget_left: u64, wall_left: u64) -> u64 {
     slice.min(budget_left).min(wall_left / 16).max(1_000_000)
 }
 
-unsafe fn run_program(ctx: Ctx, finish: Obj, src: &str) -> String {
+unsafe fn make_js_string(ctx: Ctx, s: &str) -> Val {
     let j = jsc();
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let js = unsafe { (j.str_utf16)(utf16.as_ptr(), utf16.len()) };
+    let v = unsafe { (j.make_str)(ctx, js) };
+    unsafe { (j.str_release)(js) };
+    v
+}
+
+fn build_files_json(files: &[(String, String)]) -> String {
+    let cap = 2 + files
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 6)
+        .sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push('{');
+    for (i, (k, v)) in files.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_jesc(&mut out, k);
+        out.push(':');
+        push_jesc(&mut out, v);
+    }
+    out.push('}');
+    out
+}
+
+unsafe fn run_program(
+    ctx: Ctx,
+    finish: Obj,
+    src: &str,
+    files: Option<Vec<(String, String)>>,
+) -> String {
+    let j = jsc();
+    if let Some(entries) = files {
+        let json = build_files_json(&entries);
+        drop(entries);
+        let v = unsafe { make_js_string(ctx, &json) };
+        drop(json);
+        let args = [unsafe { (j.make_num)(ctx, 2.0) }, v];
+        let mut exc: Val = null();
+        let r = unsafe { (j.call)(ctx, finish, null_mut(), 2, args.as_ptr(), &mut exc) };
+        if TIMED_OUT.load(Relaxed) {
+            return TIME_LIMIT.into();
+        }
+        if r.is_null() || !unsafe { (j.is_string)(ctx, r) } {
+            return r#"{"ok":false,"error":"failed to initialize FILES"}"#.into();
+        }
+        match unsafe { val_to_string(ctx, r) } {
+            Ok(s) if s == r#"{"ok":true}"# => {}
+            _ => return r#"{"ok":false,"error":"failed to initialize FILES"}"#.into(),
+        }
+    }
     let (kind, v) = match unsafe { eval(ctx, src, c"program.js") } {
         Ok(v) => (0.0, v),
         Err(e) => (1.0, e),
@@ -605,6 +715,9 @@ struct Test {
 
 #[cfg(feature = "testflags")]
 impl Test {
+    fn new() -> Self {
+        Self::default()
+    }
     fn no_sandbox(&self) -> bool {
         self.no_sandbox
     }
@@ -623,7 +736,9 @@ impl Test {
             "--profile" => match val().as_str() {
                 "final" => self.profile_none = false,
                 "none" => self.profile_none = true,
-                f if f.starts_with('/') => self.profile_text = Some(std::fs::read_to_string(f).unwrap_or_else(|_| die(64))),
+                f if f.starts_with('/') => {
+                    self.profile_text = Some(std::fs::read_to_string(f).unwrap_or_else(|_| die(64)))
+                }
                 _ => die(64),
             },
             "--no-rearm" => self.no_rearm = true,
@@ -639,6 +754,9 @@ struct Test;
 
 #[cfg(not(feature = "testflags"))]
 impl Test {
+    fn new() -> Self {
+        Self
+    }
     fn no_sandbox(&self) -> bool {
         false
     }
@@ -664,7 +782,14 @@ fn secs(v: String, lo: f64, hi: f64) -> f64 {
 }
 
 fn parse(args: &[String]) -> Opts {
-    let mut o = Opts { budget: 5.0, slice: 0.25, hard: 6.5, soft: 0.0, cpu: 12, test: Test::default() };
+    let mut o = Opts {
+        budget: 5.0,
+        slice: 0.25,
+        hard: 6.5,
+        soft: 0.0,
+        cpu: 12,
+        test: Test::new(),
+    };
     let mut soft = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -678,7 +803,13 @@ fn parse(args: &[String]) -> Opts {
             "--slice" => o.slice = secs(val(), 0.001, 60.0),
             "--hard" => o.hard = secs(val(), 0.01, 600.0),
             "--soft-wall" => soft = Some(secs(val(), 0.001, 600.0)),
-            "--cpu" => o.cpu = val().parse().ok().filter(|c| (1..=3600).contains(c)).unwrap_or_else(|| die(64)),
+            "--cpu" => {
+                o.cpu = val()
+                    .parse()
+                    .ok()
+                    .filter(|c| (1..=3600).contains(c))
+                    .unwrap_or_else(|| die(64))
+            }
             a => {
                 if !o.test.take(a, &mut val) {
                     die(64)
@@ -686,7 +817,11 @@ fn parse(args: &[String]) -> Opts {
             }
         }
     }
-    o.soft = soft.unwrap_or(if o.hard > 1.0 { o.hard - 0.5 } else { o.hard / 2.0 });
+    o.soft = soft.unwrap_or(if o.hard > 1.0 {
+        o.hard - 0.5
+    } else {
+        o.hard / 2.0
+    });
     if o.soft >= o.hard {
         die(64);
     }
@@ -695,7 +830,9 @@ fn parse(args: &[String]) -> Opts {
 
 fn close_inherited_fds() {
     let fds: Vec<c_int> = match std::fs::read_dir("/dev/fd") {
-        Ok(rd) => rd.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect(),
+        Ok(rd) => rd
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .collect(),
         Err(_) => (3..256).collect(),
     };
     for fd in fds {
@@ -739,7 +876,11 @@ fn watcher() {
             die(75)
         }
         let ms = (rem.as_micros() / 1000 + 1).min(i32::MAX as u128) as c_int;
-        let mut p = PollFd { fd: 0, events: 0x1, revents: 0 };
+        let mut p = PollFd {
+            fd: 0,
+            events: 0x1,
+            revents: 0,
+        };
         let n = unsafe { poll(&mut p, 1, ms) };
         if n == 0 || (n < 0 && errno() == EINTR) {
             continue;
@@ -781,7 +922,8 @@ fn self_check(root_fsid: Option<[i32; 2]>) -> bool {
             return false;
         }
         let (mut names, mut nn, mut types, mut nt) = (null_mut(), 0u32, null_mut(), 0u32);
-        if mach_port_names(mach_task_self_, &mut names, &mut nn, &mut types, &mut nt) != KERN_DENIED {
+        if mach_port_names(mach_task_self_, &mut names, &mut nn, &mut types, &mut nt) != KERN_DENIED
+        {
             return false;
         }
         if !matches!(File::open("/private/etc/hosts"), Err(e) if e.raw_os_error() == Some(EPERM)) {
@@ -799,7 +941,13 @@ fn self_check(root_fsid: Option<[i32; 2]>) -> bool {
             return false;
         }
         let mut flags: u32 = 0;
-        if csops(getpid(), CS_OPS_STATUS, &mut flags as *mut u32 as *mut c_void, 4) != 0 {
+        if csops(
+            getpid(),
+            CS_OPS_STATUS,
+            &mut flags as *mut u32 as *mut c_void,
+            4,
+        ) != 0
+        {
             return false;
         }
         if flags & CS_REQUIRED != CS_REQUIRED {
@@ -814,12 +962,95 @@ fn self_check(root_fsid: Option<[i32; 2]>) -> bool {
     true
 }
 
+fn take_u32(cur: &mut &[u8]) -> Option<usize> {
+    let (head, rest) = cur.split_at_checked(4)?;
+    *cur = rest;
+    Some(u32::from_le_bytes(head.try_into().ok()?) as usize)
+}
+
+fn take_bytes<'a>(cur: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    let (head, rest) = cur.split_at_checked(len)?;
+    *cur = rest;
+    Some(head)
+}
+
+fn read_input(stdin: &mut File) -> (Vec<u8>, Option<Vec<(String, String)>>) {
+    let mut head = [0u8; 4];
+    if stdin.read_exact(&mut head).is_err() {
+        die(74);
+    }
+    let first = u32::from_le_bytes(head);
+    if first != FRAME_V2_MAGIC {
+        let n = first as usize;
+        if n > MAX_PROGRAM {
+            die(74);
+        }
+        let mut prog = vec![0u8; n];
+        if stdin.read_exact(&mut prog).is_err() {
+            die(74);
+        }
+        return (prog, None);
+    }
+    let mut plen = [0u8; 4];
+    if stdin.read_exact(&mut plen).is_err() {
+        die(74);
+    }
+    let payload_len = u32::from_le_bytes(plen) as usize;
+    if payload_len > MAX_FRAME_V2 {
+        die(74);
+    }
+    let mut payload = vec![0u8; payload_len];
+    if stdin.read_exact(&mut payload).is_err() {
+        die(74);
+    }
+    let mut cur = payload.as_slice();
+    let code_len = take_u32(&mut cur).unwrap_or_else(|| die(74));
+    if code_len > MAX_PROGRAM {
+        die(74);
+    }
+    let prog = take_bytes(&mut cur, code_len)
+        .unwrap_or_else(|| die(74))
+        .to_vec();
+    let file_count = take_u32(&mut cur).unwrap_or_else(|| die(74));
+    if file_count > cur.len() / 8 {
+        die(74);
+    }
+    let mut files = Vec::with_capacity(file_count);
+    let mut total_file_bytes = 0usize;
+    for _ in 0..file_count {
+        let name_len = take_u32(&mut cur).unwrap_or_else(|| die(74));
+        let name_bytes = take_bytes(&mut cur, name_len).unwrap_or_else(|| die(74));
+        let body_len = take_u32(&mut cur).unwrap_or_else(|| die(74));
+        let body_bytes = take_bytes(&mut cur, body_len).unwrap_or_else(|| die(74));
+        total_file_bytes = total_file_bytes
+            .checked_add(name_len)
+            .and_then(|n| n.checked_add(body_len))
+            .unwrap_or_else(|| die(74));
+        if total_file_bytes > MAX_FILES_BYTES {
+            die(74);
+        }
+        let name = std::str::from_utf8(name_bytes)
+            .unwrap_or_else(|_| die(74))
+            .to_owned();
+        let body = std::str::from_utf8(body_bytes)
+            .unwrap_or_else(|_| die(74))
+            .to_owned();
+        files.push((name, body));
+    }
+    if !cur.is_empty() {
+        die(74);
+    }
+    (prog, Some(files))
+}
+
 // ---------------------------------------------------------------- main
 
 fn main() {
     std::panic::set_hook(Box::new(|_| die(70)));
     let t0 = Instant::now();
-    let args: Vec<String> = std::env::args_os().map(|a| a.into_string().unwrap_or_else(|_| die(64))).collect();
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.into_string().unwrap_or_else(|_| die(64)))
+        .collect();
     let o = parse(&args[1..]);
     close_inherited_fds();
     if !o.test.no_sandbox() && unsafe { sandbox_check(getpid(), null(), 0) } == 1 {
@@ -829,7 +1060,10 @@ fn main() {
     // Mutate the process environment strictly while single-threaded, before
     // spawning the watcher thread or loading JavaScriptCore. CoreFoundation's
     // pre-main constructor has already read __CF_USER_TEXT_ENCODING.
-    let strip: Vec<_> = std::env::vars_os().map(|(k, _)| k).filter(|k| k != "TZ").collect();
+    let strip: Vec<_> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| k != "TZ")
+        .collect();
     for k in strip {
         unsafe { std::env::remove_var(k) };
     }
@@ -882,7 +1116,14 @@ fn main() {
         if pre_obj.is_null() {
             die(70);
         }
-        let fin = (j.call)(ctx, pre_obj, null_mut(), 1, [emit as Val].as_ptr(), &mut exc);
+        let fin = (j.call)(
+            ctx,
+            pre_obj,
+            null_mut(),
+            1,
+            [emit as Val].as_ptr(),
+            &mut exc,
+        );
         if fin.is_null() {
             die(70);
         }
@@ -891,8 +1132,14 @@ fn main() {
             die(70);
         }
         (j.protect)(ctx, fin_obj as Val);
-        // Prewarm the prelude renderer paths (no Intl/Date/CoreFoundation use).
+        // Prewarm the prelude renderer and JSON/Object helpers (no Intl/Date/CoreFoundation use).
         let err = eval(ctx, "new Error('x')", c"warm.js").unwrap_or_else(|_| die(70));
+        let _ = eval(
+            ctx,
+            "Object.freeze(Object.assign(Object.create(null), JSON.parse('{\"a\":\"b\"}')))",
+            c"warm_files.js",
+        )
+        .unwrap_or_else(|_| die(70));
         for (kind, v) in [(0.0, (j.make_num)(ctx, 42.0)), (1.0, err)] {
             let args = [(j.make_num)(ctx, kind), v];
             let r = (j.call)(ctx, fin_obj, null_mut(), 2, args.as_ptr(), &mut exc);
@@ -934,24 +1181,24 @@ fn main() {
     let t_sandbox = t0.elapsed();
 
     let mut stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
-    let mut len = [0u8; 4];
-    if stdin.read_exact(&mut len).is_err() {
-        die(74);
-    }
-    let n = u32::from_le_bytes(len) as usize;
-    if n > MAX_PROGRAM {
-        die(74);
-    }
-    let mut prog = vec![0u8; n];
-    if stdin.read_exact(&mut prog).is_err() {
-        die(74);
-    }
+    let (prog, files) = read_input(&mut stdin);
     START_NS.store(thread_cpu_ns(), Relaxed);
     START_WALL_NS.store(wall_ns(), Relaxed);
     STARTED.store(true, Relaxed);
-    let first = next_limit(SLICE_NS.load(Relaxed), BUDGET_NS.load(Relaxed), SOFT_NS.load(Relaxed));
+    let first = next_limit(
+        SLICE_NS.load(Relaxed),
+        BUDGET_NS.load(Relaxed),
+        SOFT_NS.load(Relaxed),
+    );
     if first < SLICE_NS.load(Relaxed).min(BUDGET_NS.load(Relaxed)) {
-        unsafe { (j.set_limit)(GROUP.load(Relaxed), first as f64 / 1e9, Some(should_terminate), null_mut()) };
+        unsafe {
+            (j.set_limit)(
+                GROUP.load(Relaxed),
+                first as f64 / 1e9,
+                Some(should_terminate),
+                null_mut(),
+            )
+        };
     }
     {
         let mut g = WATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -959,8 +1206,9 @@ fn main() {
         WATCH_CV.notify_all();
     }
     let src = String::from_utf8_lossy(&prog).into_owned();
+    drop(prog);
     let t_read = t0.elapsed();
-    let rendered = unsafe { run_program(ctx, finish, &src) };
+    let rendered = unsafe { run_program(ctx, finish, &src, files) };
     let t_eval = t0.elapsed();
 
     let (console, console_truncated) = {

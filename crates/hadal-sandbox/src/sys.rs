@@ -27,6 +27,7 @@ pub const SIGKILL: c_int = 9;
 pub const SIGXCPU: c_int = 24;
 pub const EINTR: i32 = 4;
 pub const ETIMEDOUT: i32 = 60;
+pub const F_SETNOSIGPIPE: c_int = 73;
 pub const EVFILT_PROC: i16 = -5;
 pub const EV_ADD: u16 = 0x1;
 pub const EV_ERROR: u16 = 0x4000;
@@ -120,6 +121,7 @@ unsafe extern "C" {
         timeout: *const Timespec,
     ) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn sandbox_check(pid: c_int, op: *const c_char, ty: c_int, ...) -> c_int;
     static SANDBOX_CHECK_NO_REPORT: c_int;
     fn mach_host_self() -> u32;
@@ -130,6 +132,13 @@ unsafe extern "C" {
 
 pub fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+}
+
+/// Disables `SIGPIPE` delivery on `fd` (`fcntl(fd, F_SETNOSIGPIPE, 1)`), so
+/// writing to a closed pipe always returns `EPIPE` even if `SIGPIPE` is not
+/// ignored process-wide.
+pub fn set_nosigpipe(fd: c_int) {
+    let _ = unsafe { fcntl(fd, F_SETNOSIGPIPE, 1 as c_int) };
 }
 
 /// CoreFoundation text-encoding preset (`0x<UID>:0x0:0x0`) that prevents
@@ -155,10 +164,21 @@ pub enum ExitState {
 pub fn probe_exit(pid: c_int) -> ExitState {
     loop {
         let mut si = [0u32; 32]; // siginfo_t is 104 bytes; si_code at 8, si_pid at 12
-        let r = unsafe { waitid(P_PID, pid as u32, si.as_mut_ptr() as *mut c_void, WEXITED | WNOWAIT | WNOHANG) };
+        let r = unsafe {
+            waitid(
+                P_PID,
+                pid as u32,
+                si.as_mut_ptr() as *mut c_void,
+                WEXITED | WNOWAIT | WNOHANG,
+            )
+        };
         if r == 0 {
             let exited = si[3] as i32 == pid && (CLD_EXITED..=CLD_DUMPED).contains(&si[2]);
-            return if exited { ExitState::Zombie } else { ExitState::Running };
+            return if exited {
+                ExitState::Zombie
+            } else {
+                ExitState::Running
+            };
         }
         let e = errno();
         if e != EINTR {
@@ -193,9 +213,23 @@ pub fn wait_exit(pid: c_int, until: Instant) -> ExitState {
             std::thread::sleep(wait.min(Duration::from_micros(50)));
             continue;
         }
-        let ts = Timespec { sec: wait.as_secs() as i64, nsec: wait.subsec_nanos() as i64 };
-        let mut ev = KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: null_mut() };
-        let (chg, nchg) = if registered { (null(), 0) } else { (&change as *const KEvent, 1) };
+        let ts = Timespec {
+            sec: wait.as_secs() as i64,
+            nsec: wait.subsec_nanos() as i64,
+        };
+        let mut ev = KEvent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: null_mut(),
+        };
+        let (chg, nchg) = if registered {
+            (null(), 0)
+        } else {
+            (&change as *const KEvent, 1)
+        };
         let n = unsafe { kevent(kq, chg, nchg, &mut ev, 1, &ts) };
         if n < 0 || (n == 1 && ev.flags & EV_ERROR != 0) {
             std::thread::sleep(Duration::from_micros(50));
@@ -248,7 +282,11 @@ pub fn read_exit_reason(pid: c_int) -> Result<ExitReason, i32> {
         )
     };
     if n == std::mem::size_of::<RawExitReason>() as c_int {
-        Ok(ExitReason { ns: raw.ns, code: raw.code, flags: raw.flags })
+        Ok(ExitReason {
+            ns: raw.ns,
+            code: raw.code,
+            flags: raw.flags,
+        })
     } else {
         Err(errno())
     }
@@ -315,12 +353,23 @@ pub fn sandbox_check_op(pid: c_int, op: &str) -> c_int {
 /// same way kernel file checks do). Returns `0` if allowed, `1` if denied,
 /// `-1` on error.
 pub fn sandbox_check_path(pid: c_int, op: &str, path: &str) -> c_int {
-    let (Ok(c_op), Ok(c_path)) = (CString::new(op), CString::new(path)) else { return -1 };
-    unsafe { sandbox_check(pid, c_op.as_ptr(), FILTER_PATH | SANDBOX_CHECK_NO_REPORT, c_path.as_ptr()) }
+    let (Ok(c_op), Ok(c_path)) = (CString::new(op), CString::new(path)) else {
+        return -1;
+    };
+    unsafe {
+        sandbox_check(
+            pid,
+            c_op.as_ptr(),
+            FILTER_PATH | SANDBOX_CHECK_NO_REPORT,
+            c_path.as_ptr(),
+        )
+    }
 }
 
 pub fn allowed_numbers(pid: c_int, op: &str, filter_ty: c_int, max_exclusive: u32) -> Vec<u32> {
-    let Ok(c) = CString::new(op) else { return Vec::new() };
+    let Ok(c) = CString::new(op) else {
+        return Vec::new();
+    };
     (0..max_exclusive)
         .filter(|&k| unsafe { sandbox_check(pid, c.as_ptr(), filter_ty | SANDBOX_CHECK_NO_REPORT, k as i64) } == 0)
         .collect()

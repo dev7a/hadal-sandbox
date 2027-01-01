@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hadal_sandbox::canary::CanaryOptions;
-use hadal_sandbox::{DEFAULT_DEADLINE, Engine, MAX_PROGRAM, Outcome, PoolConfig, RunRecord, Sandbox, runner};
+use hadal_sandbox::{
+    DEFAULT_DEADLINE, Engine, MAX_PROGRAM, Outcome, PoolConfig, RunRecord, Sandbox, runner,
+};
 
 fn die(msg: &str) -> ! {
     eprintln!("hadal-sandbox: {msg}");
@@ -13,7 +15,9 @@ fn die(msg: &str) -> ! {
 }
 
 fn take_val(it: &mut std::slice::Iter<String>, flag: &str) -> String {
-    it.next().cloned().unwrap_or_else(|| die(&format!("{flag} needs a value")))
+    it.next()
+        .cloned()
+        .unwrap_or_else(|| die(&format!("{flag} needs a value")))
 }
 
 fn parse_secs(it: &mut std::slice::Iter<String>, flag: &str) -> Duration {
@@ -76,7 +80,10 @@ fn print_record(rec: &RunRecord, json: bool) {
         rec.worker_pid, rec.t0, rec.line_ms, rec.reap_ms, rec.cpu_ms, rec.peak_footprint
     );
     match &rec.line {
-        Some(l) => println!("line: {}", serde_json::to_string(l).expect("serialize line")),
+        Some(l) => println!(
+            "line: {}",
+            serde_json::to_string(l).expect("serialize line")
+        ),
         None => println!("line: {}", rec.raw_line.as_deref().unwrap_or("(none)")),
     }
 }
@@ -95,7 +102,9 @@ fn cmd_run(engine: Engine, args: &[String]) {
             "--deadline" => deadline = parse_secs(&mut it, a),
             "--spare-settle-ms" => {
                 settle = Duration::from_millis(
-                    take_val(&mut it, a).parse().unwrap_or_else(|_| die("bad --spare-settle-ms")),
+                    take_val(&mut it, a)
+                        .parse()
+                        .unwrap_or_else(|_| die("bad --spare-settle-ms")),
                 )
             }
             "--" => {
@@ -139,7 +148,11 @@ fn cmd_run(engine: Engine, args: &[String]) {
 
 fn cmd_canary(engine: Engine, args: &[String]) {
     let mut worker = None;
-    let mut opts = CanaryOptions { dump: false, spare_idle: None, print_progress: true };
+    let mut opts = CanaryOptions {
+        dump: false,
+        spare_idle: None,
+        print_progress: true,
+    };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -174,8 +187,14 @@ fn pct(xs: &mut [f64], q: f64) -> f64 {
 }
 
 fn cmd_bench(engine: Engine, args: &[String]) {
-    let (mut worker, mut n, mut gap, mut mode, mut out, mut deadline) =
-        (None, 20usize, 0u64, "spawn".to_string(), None, DEFAULT_DEADLINE);
+    let (mut worker, mut n, mut gap, mut mode, mut out, mut deadline) = (
+        None,
+        20usize,
+        0u64,
+        "spawn".to_string(),
+        None,
+        DEFAULT_DEADLINE,
+    );
     let mut program = b"6*7".to_vec();
     let mut pool_cap = 1usize;
     let mut it = args.iter();
@@ -184,14 +203,24 @@ fn cmd_bench(engine: Engine, args: &[String]) {
             "--worker" => worker = Some(take_val(&mut it, a)),
             "--program-file" => {
                 let path = take_val(&mut it, a);
-                let meta = std::fs::metadata(&path).unwrap_or_else(|_| die("cannot stat --program-file"));
+                let meta =
+                    std::fs::metadata(&path).unwrap_or_else(|_| die("cannot stat --program-file"));
                 if meta.len() > MAX_PROGRAM as u64 {
                     die("program too large");
                 }
-                program = std::fs::read(&path).unwrap_or_else(|_| die("cannot read --program-file"));
+                program =
+                    std::fs::read(&path).unwrap_or_else(|_| die("cannot read --program-file"));
             }
-            "--n" => n = take_val(&mut it, a).parse().unwrap_or_else(|_| die("bad --n")),
-            "--gap-ms" => gap = take_val(&mut it, a).parse().unwrap_or_else(|_| die("bad --gap-ms")),
+            "--n" => {
+                n = take_val(&mut it, a)
+                    .parse()
+                    .unwrap_or_else(|_| die("bad --n"))
+            }
+            "--gap-ms" => {
+                gap = take_val(&mut it, a)
+                    .parse()
+                    .unwrap_or_else(|_| die("bad --gap-ms"))
+            }
             "--mode" => mode = take_val(&mut it, a),
             "--out" => out = Some(take_val(&mut it, a)),
             "--deadline" => deadline = parse_secs(&mut it, a),
@@ -209,7 +238,9 @@ fn cmd_bench(engine: Engine, args: &[String]) {
         die("--mode must be spawn or spare");
     }
     let worker = resolve_worker(engine, worker);
-    let mut out_file = out.map(|p| std::fs::File::create(Path::new(&p)).unwrap_or_else(|_| die("cannot create --out")));
+    let mut out_file = out.map(|p| {
+        std::fs::File::create(Path::new(&p)).unwrap_or_else(|_| die("cannot create --out"))
+    });
 
     // One unrecorded warm-up run.
     let _ = runner::run_spawn(engine, &worker, &[], &program, deadline);
@@ -221,7 +252,10 @@ fn cmd_bench(engine: Engine, args: &[String]) {
             engine,
             worker.clone(),
             Vec::new(),
-            PoolConfig { capacity: pool_cap, ..PoolConfig::default() },
+            PoolConfig {
+                capacity: pool_cap,
+                ..PoolConfig::default()
+            },
         );
         std::thread::sleep(Duration::from_millis(100));
         p
@@ -242,12 +276,18 @@ fn cmd_bench(engine: Engine, args: &[String]) {
             reaps.push(r);
         }
         if let Some(f) = &mut out_file {
-            let _ = writeln!(f, "{}", serde_json::to_string(&rec).expect("serialize record"));
+            let _ = writeln!(
+                f,
+                "{}",
+                serde_json::to_string(&rec).expect("serialize record")
+            );
         }
     }
     let (l50, l90) = (pct(&mut lines, 0.5), pct(&mut lines, 0.9));
     let (r50, r90) = (pct(&mut reaps, 0.5), pct(&mut reaps, 0.9));
-    eprintln!("bench mode={mode} n={n} gap_ms={gap}: line p50 {l50:.3} ms p90 {l90:.3} ms; reap p50 {r50:.3} ms p90 {r90:.3} ms");
+    eprintln!(
+        "bench mode={mode} n={n} gap_ms={gap}: line p50 {l50:.3} ms p90 {l90:.3} ms; reap p50 {r50:.3} ms p90 {r90:.3} ms"
+    );
 }
 
 fn main() {

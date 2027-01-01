@@ -8,6 +8,7 @@
 // `hadal-sandbox canary` and the workers' self-checks.
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <libproc.h>
 #include <mach/host_info.h>
 #include <mach/kern_return.h>
@@ -65,7 +66,7 @@ int main(void) {
          EVFILT_PROC, EV_ADD, EV_ERROR, NOTE_EXIT);
   printf("mach/proc: HOST_CPU_LOAD_INFO=%d RUSAGE_INFO_V4=%d PROC_PIDTASKINFO=%d KERN_DENIED=%d\n",
          HOST_CPU_LOAD_INFO, RUSAGE_INFO_V4, PROC_PIDTASKINFO, KERN_DENIED);
-  printf("misc: AF_INET=%d SOCK_DGRAM=%d EPERM=%d EINTR=%d ETIMEDOUT=%d SIGKILL=%d SIGCHLD=%d SA_NOCLDWAIT=0x%x RTLD_NOW=0x%x RTLD_LOCAL=0x%x\n",
-         AF_INET, SOCK_DGRAM, EPERM, EINTR, ETIMEDOUT, SIGKILL, SIGCHLD, SA_NOCLDWAIT, RTLD_NOW, RTLD_LOCAL);
+  printf("misc: AF_INET=%d SOCK_DGRAM=%d EPERM=%d EINTR=%d ETIMEDOUT=%d F_SETNOSIGPIPE=%d SIGKILL=%d SIGCHLD=%d SA_NOCLDWAIT=0x%x RTLD_NOW=0x%x RTLD_LOCAL=0x%x\n",
+         AF_INET, SOCK_DGRAM, EPERM, EINTR, ETIMEDOUT, F_SETNOSIGPIPE, SIGKILL, SIGCHLD, SA_NOCLDWAIT, RTLD_NOW, RTLD_LOCAL);
   return 0;
 }

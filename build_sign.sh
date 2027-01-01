@@ -344,6 +344,31 @@ fi
 
 codesign --verify --strict "${VERIFY_LIST[@]}"
 
+# Every signed worker must carry zero entitlements (no get-task-allow, allow-jit,
+# or allow-unsigned-executable-memory).
+check_no_entitlements() {
+  local bin=$1 entitlements parsed
+  entitlements=$(codesign --display --entitlements - --xml "$bin" 2>/dev/null) || \
+    fail "cannot read entitlements of $bin"
+  if grep -qi 'get-task-allow' <<< "$entitlements"; then
+    fail "$bin carries get-task-allow entitlement"
+  fi
+  if [ -n "$entitlements" ]; then
+    parsed=$(plutil -convert json -o - - <<< "$entitlements" 2>&1) || parsed=
+    if [ "$parsed" != "{}" ]; then
+      fail "$bin carries unexpected entitlements"
+    fi
+  fi
+}
+
+for pair in "${PRODUCED_WORKERS[@]}"; do
+  f=${pair%%:*}
+  case "$(basename "$f")" in
+    *-plain) ;;
+    *) check_no_entitlements "$f" ;;
+  esac
+done
+
 echo "== signatures"
 for f in "${PRODUCED[@]}"; do
   printf '%s %s devid_authority=%s\n' "$(basename "$f")" \

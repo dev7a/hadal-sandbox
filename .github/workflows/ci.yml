@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+          cargo +1.98.1 --version
+
+      - name: Fetch locked dependencies
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 fetch --locked
+
+      - name: Format and lint
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 fmt --all -- --check
+          cargo +1.98.1 clippy --workspace --all-targets --locked --offline -- -D warnings
+          cargo +1.98.1 clippy -p hadal-sandbox-js -p hadal-sandbox-py --features testflags --locked --offline -- -D warnings
+
+      - name: Run unit, library, and doc tests
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 test --workspace --locked --offline --lib
+          cargo +1.98.1 test --workspace --locked --offline --test unit
+          cargo +1.98.1 test --workspace --locked --offline --doc
+          cargo +1.98.1 test -p hadal-sandbox --locked --offline --test integration --no-run
+
+      - name: Build and ad-hoc sign workers and tools
+        run: |
+          set -euo pipefail
+          ./build_sign.sh --adhoc
+          ./out/layout

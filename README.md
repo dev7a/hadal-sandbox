@@ -10,14 +10,14 @@ Spinning up a container or virtual machine for every short snippet adds latency 
 
 ### Scope
 
-- **Built for:** short-lived, pure-compute JavaScript and Python snippets on Apple Silicon macOS — deterministic math, text/JSON wrangling, and LLM code-execution tools (built for Hadal, usable as a standalone Rust crate or CLI).
+- **Built for:** short-lived, pure-compute JavaScript and Python snippets on Apple Silicon macOS — deterministic math, text/JSON/CSV wrangling, and agent code-execution tools (usable as a Rust library crate or standalone CLI).
 - **Not built for:** third-party packages or native extensions (`npm`, `pip`, `numpy`), filesystem I/O, network access, or persistent REPL sessions. Every invocation runs in a fresh, stateless worker process with no network and no write access (and zero file reads for Python), then exits.
 
 ## How It Works
 
 1. **Isolated launch:** The host (`hadal-sandbox` library or CLI) spawns a worker under `/usr/sbin/taskpolicy -m 256 -c utility` (256 MiB physical-footprint Jetsam limit, utility QoS) — or claims an already-warmed worker from `SparePool`.
 2. **Self-confinement before input:** Each worker initializes its engine — system **JavaScriptCore** (JIT and WebAssembly disabled) or **Pydantic Monty 1.7.0** (a framework-free Rust Python runtime) — applies an embedded deny-by-default Seatbelt profile (`profiles/js.sb` or `profiles/py.sb`), and runs a fail-closed confinement and Hardened Runtime self-check before reading stdin.
-3. **One-shot bounded execution:** The host sends one length-framed UTF-8 program (max 256 KiB). The worker evaluates it under cumulative CPU, wall-clock, and memory limits, writes one strict RFC 8259 JSON line (max 1 MiB) to stdout, and terminates.
+3. **One-shot bounded execution:** The host sends either a v1 length-framed UTF-8 program (max 256 KiB) or a v2 (`HSB2`) frame carrying code (max 256 KiB) plus optional read-only `FILES` (max 4 MiB total UTF-8). The worker evaluates it under cumulative CPU, wall-clock, and memory limits, writes one strict RFC 8259 JSON line (max 1 MiB) to stdout, and terminates.
 4. **OS-update verification:** Because macOS updates can change internal syscalls or Mach traps, `hadal-sandbox canary` inspects live workers from outside (`sandbox_check`, allowlist scans, CPU/memory/exit-reason checks) so hosts can verify confinement before serving traffic.
 
 > **Platform target:** Profiles and FFI struct layouts were derived on **macOS 27.2 (Darwin 27.2.0, Apple Silicon)**. Run `out/layout` and both engine canaries after every macOS update.
@@ -42,15 +42,29 @@ out/nocrash out/hadal-sandbox --engine python canary
 ### Library Usage
 
 ```rust
+use std::collections::BTreeMap;
 use hadal_sandbox::{Engine, Outcome, PoolConfig, RunOptions, Sandbox};
 
-let sb = Sandbox::discover()?; // locates *-devid or *-adhoc-hr next to the executable
+// Strict discovery (no current_dir lookup) + ~250 ms parallel readiness probe:
+let sb = Sandbox::discover_strict()?;
+sb.probe_readiness()?;
+
 let rec = sb.run_spawn(Engine::Python, b"sum(range(10))", &RunOptions::default());
 assert_eq!(rec.outcome, Outcome::Ok);
 
 // Reusable warm spare pool with proactive timer-based idle retirement (default 90 s):
 let pool = sb.pool(Engine::JavaScript, PoolConfig::default());
 let rec = pool.run(b"6 * 7", RunOptions::default().deadline);
+assert_eq!(rec.outcome, Outcome::Ok);
+
+// Pass read-only UTF-8 files (up to 4 MiB total) via v2 (`HSB2`) framing:
+let mut files = BTreeMap::new();
+files.insert("data.csv".into(), "a,b\n1,2\n3,4\n".into());
+let rec = pool.run_with_files(
+    b"FILES['data.csv'].trim().split('\\n').length",
+    &files,
+    RunOptions::default().deadline,
+);
 assert_eq!(rec.outcome, Outcome::Ok);
 ```
 
@@ -88,11 +102,11 @@ Outputs written to `out/` (gitignored):
 | `out/nocrash` | Crash-report-suppressing launcher |
 | `out/layout` | ABI offset verification tool |
 
-`build_sign.sh` aborts before signing if any crate warns, if any binary embeds `$HOME/`, or if a worker does not embed its Seatbelt profile verbatim exactly once.
+`build_sign.sh` aborts before signing if any crate warns, if any binary embeds `$HOME/`, or if a worker does not embed its Seatbelt profile verbatim exactly once, and verifies after signing that every signed worker passes `codesign --verify --strict` with zero entitlements.
 
 ## Embedding in Another Project
 
-Consumers (such as `hadal`) can depend on `hadal-sandbox` purely from source — with no prebuilt binary dependencies — by pulling the host library crate via Cargo and building/signing the two worker executables from that same pinned checkout.
+Consumers can depend on `hadal-sandbox` purely from source — with no prebuilt binary dependencies — by pulling the host library crate via Cargo and building/signing the two worker executables from that same pinned checkout.
 
 ### 1. Add the library dependency
 
@@ -169,10 +183,15 @@ done
 - **Hardened Runtime with no entitlements:** Sign workers with `-o runtime` and **no entitlements** — never grant `com.apple.security.cs.allow-jit` or `allow-unsigned-executable-memory`, because `CS_RUNTIME` without JIT exemptions blocks anonymous `R-X` pages. Plain linker-signed workers fail self-check with exit `72`.
 - **Keep `testflags` off:** Never enable `--features testflags` on shipped worker binaries.
 - **Locating workers at runtime:**
+  - `Sandbox::discover_strict()` returns a typed `Result<Sandbox, ReadinessError>` without consulting `current_dir()`:
+    1. If `HADAL_SANDBOX_DIR` is set, looks only in that directory and fails fast if the directory or either worker is missing.
+    2. Otherwise checks next to `std::env::current_exe()` for `hadal-sandbox-{js,py}-devid`, then `hadal-sandbox-{js,py}-adhoc-hr`, then Cargo `target/release` signed siblings (when launched from `target/{debug,release}` or `deps/`), and finally clean `hadal-sandbox-{js,py}` names next to `current_exe()` (for app bundles where helpers live in `Contents/MacOS/`).
   - `Sandbox::discover()` looks next to `std::env::current_exe()` for `hadal-sandbox-{js,py}-devid`, falling back to `hadal-sandbox-{js,py}-adhoc-hr`.
   - `Sandbox::from_dir(dir)` runs the same lookup in a custom directory (for example, `Contents/Helpers/` inside a `.app` bundle).
   - `Sandbox::new(js_worker, py_worker)` accepts explicit binary paths directly.
-- **Verify after packaging or OS updates:** Call `sb.canary(Engine::JavaScript, &CanaryOptions::default())` and `sb.canary(Engine::Python, &CanaryOptions::default())` outside any enclosing Seatbelt sandbox (or wrap your verification command in `out/nocrash` to suppress `.ips` reports from expected limit tests).
+- **Verify at startup, after packaging, or after OS updates:**
+  - Call `sb.probe_readiness()` at host startup (~250 ms, parallel across both engines) to verify live Seatbelt policy shape and `1 + 1 == 2`, returning typed `ReadinessError` variants (`EnvDirMissing`, `WorkerMissing`, `NotHardenedRuntime` on exit `72`, `OuterSandbox` on exit `71`, `PolicyViolation`, `ProbeFailed`).
+  - Call `sb.canary(Engine::JavaScript, &CanaryOptions::default())` and `sb.canary(Engine::Python, &CanaryOptions::default())` outside any enclosing Seatbelt sandbox (or wrap your verification command in `out/nocrash` to suppress `.ips` reports from expected limit tests) for the full confinement, budget, and exit-reason suite.
 
 ## CLI and Canary
 
@@ -258,13 +277,53 @@ After any macOS update:
 3. Run both canaries under `out/nocrash` and confirm exit `0`.
 4. On major macOS releases, audit whether Apple introduced any new Seatbelt operations left open by `(deny default)` beyond the hard-coded 67-entry `CLOSED_OPS` table in `crates/hadal-sandbox/src/canary.rs`.
 
+## Runtime Capabilities and Limits
+
+Both runtimes are stateless per call, isolated from the filesystem and network (`TZ=UTC`), cap `console` and `result`/`error` at 64 KiB UTF-16 each, and evaluate the final top-level expression as `result` (`null` if ending on a statement or `None`/`undefined`).
+
+### Read-Only `FILES` Binding (v2 Framing)
+
+When invoked via `Sandbox::run_spawn_with_files`, `SparePool::run_with_files`, or `runner::{run_spawn_with_files,run_spare_with_files}`, the host sends a v2 (`HSB2`) frame with up to **256 KiB** of UTF-8 code and up to **4 MiB** total UTF-8 across `(name, body)` pairs:
+
+- **Python:** bound as a native Monty input `FILES: dict[str, str]` before execution (so `from __future__` imports and 1-based traceback line numbers remain intact).
+- **JavaScript:** bound as a non-writable, non-configurable, frozen null-prototype `globalThis.FILES` object (`Object.create(null)` — prototype-pollution safe for keys like `__proto__`; use `Object.keys(FILES)`, `Object.hasOwn(FILES, k)`, or `k in FILES` rather than `FILES.hasOwnProperty`).
+
+### Python (`hadal-sandbox-py`, Monty 1.7.0)
+
+Monty 1.7.0 implements a pure-Rust Python 3.14 subset without CPython or C extensions:
+
+- **Available stdlib (31 modules):** `math`, `statistics`, `decimal`, `random`, `bisect`, `colorsys`, `json`, `csv`, `tomllib`, `re`, `base64`, `binascii`, `hashlib`, `unicodedata`, `fnmatch`, `keyword`, `collections` (`deque`, `namedtuple`, `defaultdict`, `Counter`), `itertools`, `functools` (`reduce`, `partial`, `cache`, `lru_cache`), `copy`, `dataclasses`, `typing`, `annotationlib`, `datetime`, `time`, `asyncio`, `os`, `os.path`/`posixpath`, `pathlib`, `stat`, `sys`.
+- **Unavailable:** third-party packages (`numpy`, `pandas`, `scipy`, etc.); `io` (`StringIO`/`BytesIO`), `heapq`, `fractions`, `string`, `operator`, `enum`, `abc`, `struct`, `textwrap`, `difflib`, `pprint`, `cmath`, `calendar`, `zoneinfo`, `uuid`, `hmac`, `secrets`, `zlib`, `gzip`, `zipfile`, `tarfile`, `pickle`, `sqlite3`, `urllib`, `html`, `xml`, `contextlib`, `socket`, `subprocess`, `threading`, `multiprocessing`, `ctypes`.
+- **Key runtime caveats:**
+  - `open()` raises `PermissionError`, `os.environ` is `{}`, and `os.urandom()` raises `RuntimeError` (use `random`, seeded from OS entropy).
+  - Generator expressions, `re.finditer()`, `zip()`, `enumerate()`, `reversed()`, and `Counter.elements()` materialize eagerly to `list` (wrap with `iter(...)` before `next(...)`; `itertools.*`, `map`, and `filter` are lazy).
+  - No `del`, `yield`/`yield from`, method decorators (`@property`/`@classmethod`/`@staticmethod`), `metaclass=`, `except*`, or `async for`/`async with`.
+  - Fixed UTC timezone (`datetime.timezone.utc`; no `datetime.UTC`), fixed recursion limit `1000`, and fixed 4,300-digit `int`/`Decimal` string conversion limits.
+  - `csv`: pass `FILES["name.csv"].splitlines()` to `csv.reader`/`csv.DictReader`; for `csv.writer` without `io.StringIO`, pass an object with a `write(self, s)` method.
+
+### JavaScript (`hadal-sandbox-js`, JavaScriptCore)
+
+Runs system JavaScriptCore in interpreter-only mode (JIT and WebAssembly disabled by Apple Hardened Runtime without `allow-jit`):
+
+- **Available:** modern ES built-ins (`Map`, `Set`, `BigInt`, `JSON`, `Math`, `Date` in UTC at 1 ms resolution, `RegExp` with `/u`, `/v`, named groups, lookbehind, and replace callbacks, `Intl` with full ICU locales/currency/collation and IANA timezones defaulting to `en-US`/UTC, `ArrayBuffer`, `DataView`, TypedArrays, Iterator helpers, `console`, and `FILES`).
+- **Unavailable:** WebAssembly, `SharedArrayBuffer`, Node.js APIs (`require`, `process`, `Buffer`, `fs`, `crypto`), and DOM/Web APIs (`fetch`, `URL`, `TextEncoder`, `structuredClone`, `setTimeout`/`setInterval`, `Temporal`).
+- **Synchronous only:** top-level `await` is unsupported, and returning a top-level `Promise` is rejected as an error.
+- **Result formatting:** strings return verbatim; other values use `JSON.stringify(v)` falling back to `String(v)` (convert `BigInt` fields before returning objects).
+
 ## Host Contract and Caveats
 
 - **Launch wrapper**: Workers run under `/usr/sbin/taskpolicy -m 256 -c utility`.
 - **Environment**: JavaScript workers receive `__CF_USER_TEXT_ENCODING` and `-AppleLanguages (en-US)`. Python workers require `MallocLargeCache=0` (exit `64` without it) and `RLIMIT_STACK >= 4 MiB` (exit `73` below it).
-- **Wire protocol**: Host writes `[u32 LE byte length][UTF-8 program]` (max 256 KiB) and keeps stdin open until exit. Worker writes one UTF-8 RFC 8259 JSON line (max 1 MiB) and calls `_exit(0)`. Host drops stdout immediately upon seeing the first complete line.
+- **Wire protocol**:
+  - Legacy v1: `[u32 LE byte length][UTF-8 program]` (max 256 KiB).
+  - v2 (`HSB2`): `[u32 LE 0x32425348][u32 LE payload_len][u32 LE code_len][code][u32 LE file_count]([u32 LE name_len][name][u32 LE body_len][body])*` (code `<= 256 KiB`, total file bytes `<= 4 MiB`).
+  - Host sets `F_SETNOSIGPIPE` on worker stdin, writes large frames asynchronously so multi-MB inputs never deadlock on the 64 KiB pipe buffer, and keeps stdin open until exit. Worker writes one UTF-8 RFC 8259 JSON line (max 1 MiB) and calls `_exit(0)`. Host drops stdout immediately upon seeing the first complete line.
 - **Outcome classification**: `ok`, `program_error`, `time_limit`, `memory_limit`, `deadline`, `engine_trap`, `crash`, `sandbox_failed`, `input_closed`, `usage_error`, `launch_failed`, `program_too_large`, `line_overflow`, `other`. `Outcome::Ok` requires both a valid `"ok":true` JSON line and worker exit code `0`.
 - **Spare pool**: `SparePool` uses a synchronized background maintainer thread to retire spares before `max_idle_age` (default 90 s), replace checked-out or exited workers automatically (with backoff on repeated spawn errors), and explicitly reap every child on `Drop`.
 - **Known engine notes**:
   - `hadal-sandbox-js`: Top-level `Promise` rejection checks `v instanceof Promise` and `Promise.resolve(v) === v`; objects with tampered `constructor`/`Symbol.species` can still bypass `Promise.resolve` identity because JSC exposes no public C API `JSValueIsPromise` check. Lone UTF-16 surrogates are sanitized via `wellFormed()` so emitted JSON is always valid RFC 8259 UTF-8.
-  - `hadal-sandbox-py`: `monty-alloc` enforces an accounting memory limit (soft `MemoryError` at 160 MiB, hard exit `65` at 176 MiB). See [`profiles/README.md`](profiles/README.md) for residual native channels and self-check vs. canary scope.
+  - `hadal-sandbox-py`: `monty-alloc` enforces an accounting memory limit (soft `MemoryError` at 160 MiB, hard exit `65` at 224 MiB). See [`profiles/README.md`](profiles/README.md) for residual native channels and self-check vs. canary scope.
+
+## License
+
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

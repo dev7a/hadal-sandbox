@@ -32,7 +32,7 @@ Normal JS/Python code cannot issue raw syscalls. If an attacker achieved native 
 | `proc_info(LISTCOALITIONS)` | Open | Open | Outside Seatbelt syscall filter and all 226 operations; exposes host coalition/process counts. |
 | `kill(pid,0)`, `csops(pid)`, `proc_pidinfo(pid)` | Open (existence oracle) | Open (existence oracle) | `EPERM` vs. `ESRCH` for live vs. absent PIDs; outside syscall filter. |
 | Commpage host facts | Open | Open | Read-only page mapped into every process (memory size, CPU counts, boot time). |
-| Pre-sandbox Mach send rights (`notifyd`, `logd`) | Open | Open (reduced — no frameworks linked) | `mach-lookup` is checked at lookup time only; `mach_msg2_trap` can send to ports acquired before `sandbox_init`. `hadal` must never trust Darwin notifications or unified-log lines from workers. |
+| Pre-sandbox Mach send rights (`notifyd`, `logd`) | Open | Open (reduced — no frameworks linked) | `mach-lookup` is checked at lookup time only; `mach_msg2_trap` can send to ports acquired before `sandbox_init`. The host must never trust Darwin notifications or unified-log lines from workers. |
 | `kevent_qos` / `kevent_id` (`EVFILT_PROC`, `EVFILT_FS`, `EVFILT_MEMORYSTATUS`) | Open (libdispatch) | **Closed** | JS worker can watch fork/exec/exit/signal of nameable PIDs; eliminated in Python worker. |
 | `mach_generate_activity_id` global counter | Open (`os_log`) | **Closed** | Host-global counter covert/side channel; eliminated in Python worker. |
 | `ulock_wake` / `ulock_wait2` shared-file wake | Open (ICU `.dat`) | **Closed** | Cross-process wake channel on `MAP_SHARED` readable files; eliminated in Python worker. |
