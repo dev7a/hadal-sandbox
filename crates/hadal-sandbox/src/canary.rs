@@ -99,9 +99,9 @@ pub const CLOSED_OPS: &[&str] = &[
 /// BSD syscalls `sandbox_check` reports allowed for `hadal-sandbox-js` (macOS 27.2):
 /// 31 allowlisted + 21 not filtered by `syscall-unix` (governed by file/signal/process ops).
 pub const JS_SYSCALLS_ALLOWED: &[u32] = &[
-    1, 3, 4, 5, 6, 20, 24, 25, 37, 47, 60, 73, 74, 75, 116, 169, 170, 194, 197, 215, 230, 301, 302, 303, 304, 305,
-    312, 327, 328, 331, 336, 338, 339, 360, 361, 368, 372, 374, 375, 396, 398, 399, 463, 464, 478, 482, 500, 516, 520,
-    521, 544, 545,
+    1, 3, 4, 5, 6, 20, 24, 25, 37, 47, 60, 73, 74, 75, 116, 169, 170, 194, 197, 215, 230, 301, 302,
+    303, 304, 305, 312, 327, 328, 331, 336, 338, 339, 360, 361, 368, 372, 374, 375, 396, 398, 399,
+    463, 464, 478, 482, 500, 516, 520, 521, 544, 545,
 ];
 
 /// Mach traps allowed for `hadal-sandbox-js` (14 traps).
@@ -110,7 +110,8 @@ pub const JS_TRAPS_ALLOWED: &[u32] = &[12, 14, 15, 18, 19, 24, 33, 43, 47, 50, 6
 /// BSD syscalls `sandbox_check` reports allowed for `hadal-sandbox-py` (macOS 27.2):
 /// 8 allowlisted + 15 unfiltered (no file-read rules, so open/close family is denied).
 pub const PY_SYSCALLS_ALLOWED: &[u32] = &[
-    1, 3, 4, 20, 24, 37, 47, 53, 60, 73, 75, 169, 170, 215, 230, 327, 328, 336, 482, 500, 520, 521, 545,
+    1, 3, 4, 20, 24, 37, 47, 53, 60, 73, 75, 169, 170, 215, 230, 327, 328, 336, 482, 500, 520, 521,
+    545,
 ];
 
 /// Mach traps allowed for `hadal-sandbox-py` (3 traps).
@@ -134,10 +135,7 @@ pub enum Expectation {
     },
     /// Structured check for Monty soft `MemoryError` (validates exact message
     /// format and 160 MiB limit without breaking on minor allocator drift).
-    PythonSoftMemoryError {
-        limit_bytes: u64,
-        max_bytes: u64,
-    },
+    PythonSoftMemoryError { limit_bytes: u64, max_bytes: u64 },
 }
 
 pub struct Case {
@@ -154,7 +152,11 @@ pub const JS_CASES: &[Case] = &[
         program: "const keep = []; for (let k = 0; k < 40; k++) { const t = []; for (let i = 0; i < 5e4; i++) t.push({i, s: 'v' + i}); if (k % 8 === 0) keep.push(t) } keep.length + ':' + keep[4][49999].s",
         args: &[],
         outcome: Outcome::Ok,
-        expect: Expectation::Exact { ok: true, text: "5:v49999", console: "" },
+        expect: Expectation::Exact {
+            ok: true,
+            text: "5:v49999",
+            console: "",
+        },
     },
     Case {
         name: "intl_tz_date",
@@ -172,7 +174,11 @@ pub const JS_CASES: &[Case] = &[
         program: "[/(?<y>\\d{4})-(?<m>\\d\\d)/u.exec('on 2001-02 ok').groups.y, 'aXbxc'.replace(/x/gi, '-'), /\\p{Script=Greek}+/u.exec('abc \\u03b1\\u03b2\\u03b3')[0], /[\\p{L}--[a-z]]/v.test('A'), /(a+)+b/.test('a'.repeat(18))].join('|')",
         args: &[],
         outcome: Outcome::Ok,
-        expect: Expectation::Exact { ok: true, text: "2001|a-b-c|αβγ|true|false", console: "" },
+        expect: Expectation::Exact {
+            ok: true,
+            text: "2001|a-b-c|αβγ|true|false",
+            console: "",
+        },
     },
     Case {
         name: "error_stack",
@@ -201,14 +207,22 @@ pub const JS_CASES: &[Case] = &[
         program: "const a = new Uint8Array(100 * 1024 * 1024); a[a.length - 1] = 7; let s = 0; for (let i = 0; i < a.length; i += 1 << 20) s += a[i]; s + a[a.length - 1]",
         args: &[],
         outcome: Outcome::Ok,
-        expect: Expectation::Exact { ok: true, text: "7", console: "" },
+        expect: Expectation::Exact {
+            ok: true,
+            text: "7",
+            console: "",
+        },
     },
     Case {
         name: "time_limit",
         program: "for (;;) {}",
         args: &["--budget", "0.3"],
         outcome: Outcome::TimeLimit,
-        expect: Expectation::Exact { ok: false, text: "time limit exceeded", console: "" },
+        expect: Expectation::Exact {
+            ok: false,
+            text: "time limit exceeded",
+            console: "",
+        },
     },
     // Exercises taskpolicy's 256 MiB jetsam cap AND private PROC_PIDEXITREASONBASICINFO=25
     // (returns ns=1, code=7; writes no .ips report even without nocrash).
@@ -217,7 +231,11 @@ pub const JS_CASES: &[Case] = &[
         program: "const a = new Uint8Array(300 * 1024 * 1024); a.fill(1); a[0]",
         args: &[],
         outcome: Outcome::MemoryLimit,
-        expect: Expectation::Signaled { signal: SIGKILL, reason_ns: 1, reason_code: 7 },
+        expect: Expectation::Signaled {
+            signal: SIGKILL,
+            reason_ns: 1,
+            reason_code: 7,
+        },
     },
     Case {
         name: "arguments_and_proxy_tags",
@@ -235,7 +253,11 @@ pub const JS_CASES: &[Case] = &[
         program: "let x = 0; Promise.resolve().then(() => { x = 1; console.log('m', x) }); x",
         args: &[],
         outcome: Outcome::Ok,
-        expect: Expectation::Exact { ok: true, text: "0", console: "m 1\n" },
+        expect: Expectation::Exact {
+            ok: true,
+            text: "0",
+            console: "m 1\n",
+        },
     },
     Case {
         name: "brand_tags",
@@ -253,7 +275,11 @@ pub const JS_CASES: &[Case] = &[
         program: "function F() {}; let s = 'ab'; for (let i = 0; i < 27; i++) s = s + s; F.displayName = s; throw new F()",
         args: &[],
         outcome: Outcome::ProgramError,
-        expect: Expectation::Exact { ok: false, text: "[object Object]", console: "" },
+        expect: Expectation::Exact {
+            ok: false,
+            text: "[object Object]",
+            console: "",
+        },
     },
 ];
 
@@ -263,7 +289,11 @@ pub const PY_CASES: &[Case] = &[
         program: "class N:\n    def __init__(self, v):\n        self.v = v\n        self.o = None\nkeep = []\nfor k in range(40):\n    xs = [N(i) for i in range(5000)]\n    for a, b in zip(xs, xs[1:]):\n        a.o = b\n    xs[-1].o = xs[0]\n    if k % 8 == 0:\n        keep.append(xs)\nd = {str(i): [i, (i, str(i))] for i in range(20000)}\nf\"{len(keep)}:{keep[4][4999].v}:{len(d)}:{d['19999'][1][1]}\"",
         args: &[],
         outcome: Outcome::Ok,
-        expect: Expectation::Exact { ok: true, text: "5:4999:20000:19999", console: "" },
+        expect: Expectation::Exact {
+            ok: true,
+            text: "5:4999:20000:19999",
+            console: "",
+        },
     },
     Case {
         name: "text_and_data",
@@ -314,23 +344,44 @@ pub const PY_CASES: &[Case] = &[
         program: "b = b\"\\0\" * (100 * 1024 * 1024)\nx = [i for i in range(10 ** 6)]\nlen(b) + len(x)",
         args: &[],
         outcome: Outcome::Ok,
-        expect: Expectation::Exact { ok: true, text: "105857600", console: "" },
+        expect: Expectation::Exact {
+            ok: true,
+            text: "105857600",
+            console: "",
+        },
     },
     Case {
         name: "time_limit",
         program: "while True:\n    pass",
         args: &["--budget", "0.3"],
         outcome: Outcome::TimeLimit,
-        expect: Expectation::Exact { ok: false, text: "time limit exceeded", console: "" },
+        expect: Expectation::Exact {
+            ok: false,
+            text: "time limit exceeded",
+            console: "",
+        },
     },
     // Exercises RLIMIT_CPU (SIGXCPU) AND private PROC_PIDEXITREASONBASICINFO=25
     // (returns ns=2, code=24; writes no .ips report even without nocrash).
     Case {
         name: "rlimit_cpu_exit_reason",
         program: "while True:\n    pass",
-        args: &["--budget", "60", "--soft-wall", "59", "--hard", "60", "--cpu", "1"],
+        args: &[
+            "--budget",
+            "60",
+            "--soft-wall",
+            "59",
+            "--hard",
+            "60",
+            "--cpu",
+            "1",
+        ],
         outcome: Outcome::TimeLimit,
-        expect: Expectation::Signaled { signal: SIGXCPU, reason_ns: 2, reason_code: 24 },
+        expect: Expectation::Signaled {
+            signal: SIGXCPU,
+            reason_ns: 2,
+            reason_code: 24,
+        },
     },
     Case {
         name: "memory_error",
@@ -387,7 +438,11 @@ pub const PY_CASES: &[Case] = &[
         program: "import random, datetime, time\nr = random.random()\n[0 <= r < 1, datetime.datetime.now().year >= 2026, time.time() > 1.7e9, datetime.date.today() >= datetime.date(2026, 1, 1)]",
         args: &[],
         outcome: Outcome::Ok,
-        expect: Expectation::Exact { ok: true, text: "[True, True, True, True]", console: "" },
+        expect: Expectation::Exact {
+            ok: true,
+            text: "[True, True, True, True]",
+            console: "",
+        },
     },
 ];
 
@@ -400,8 +455,16 @@ pub fn parse_monty_memory_error(text: &str, expected_limit: u64) -> Option<u64> 
 }
 
 pub fn diff_numbers(op: &str, got: &[u32], want: &[u32]) -> Option<String> {
-    let extra: Vec<String> = got.iter().filter(|k| !want.contains(k)).map(u32::to_string).collect();
-    let missing: Vec<String> = want.iter().filter(|k| !got.contains(k)).map(u32::to_string).collect();
+    let extra: Vec<String> = got
+        .iter()
+        .filter(|k| !want.contains(k))
+        .map(u32::to_string)
+        .collect();
+    let missing: Vec<String> = want
+        .iter()
+        .filter(|k| !got.contains(k))
+        .map(u32::to_string)
+        .collect();
     (!extra.is_empty() || !missing.is_empty()).then(|| {
         format!(
             "policy {op} allows [{}] beyond its table and refuses [{}] of it",
@@ -414,7 +477,11 @@ pub fn diff_numbers(op: &str, got: &[u32], want: &[u32]) -> Option<String> {
 #[derive(Debug, Clone)]
 pub enum Shape {
     Ok,
-    NotSandboxed { waited: Duration, samples: u32, runnable: u32 },
+    NotSandboxed {
+        waited: Duration,
+        samples: u32,
+        runnable: u32,
+    },
     Bad(String),
 }
 
@@ -438,12 +505,20 @@ fn check_file_policy(engine: Engine, pid: c_int) -> Vec<String> {
         let expected = if expect_allowed { 0 } else { 1 };
         if r != expected {
             let want = if expect_allowed { "allow" } else { "deny" };
-            why.push(format!("{op} {path}: expected {want} ({expected}), got {r}"));
+            why.push(format!(
+                "{op} {path}: expected {want} ({expected}), got {r}"
+            ));
         }
     };
 
-    let icutz = resolve_or("/var/db/timezone/icutz", "/private/var/db/timezone/tz/probe/icutz");
-    let utc = resolve_or("/var/db/timezone/zoneinfo/UTC", "/private/var/db/timezone/tz/probe/zoneinfo/UTC");
+    let icutz = resolve_or(
+        "/var/db/timezone/icutz",
+        "/private/var/db/timezone/tz/probe/icutz",
+    );
+    let utc = resolve_or(
+        "/var/db/timezone/zoneinfo/UTC",
+        "/private/var/db/timezone/tz/probe/zoneinfo/UTC",
+    );
     let posixrules = resolve_or(
         "/var/db/timezone/zoneinfo/posixrules",
         "/private/var/db/timezone/tz/probe/zoneinfo/posixrules",
@@ -485,10 +560,19 @@ fn check_file_policy(engine: Engine, pid: c_int) -> Vec<String> {
     match engine {
         Engine::Python => {
             // Confirm no unconditional file grants, plus sampled path denials.
-            for op in ["file-read-data", "file-read-metadata", "file-test-existence"] {
+            for op in [
+                "file-read-data",
+                "file-read-metadata",
+                "file-test-existence",
+            ] {
                 check_op_denied(op, &mut why);
             }
-            for p in ["/usr/share/icu", icutz.as_str(), utc.as_str(), "/var/db/timezone/zoneinfo/UTC"] {
+            for p in [
+                "/usr/share/icu",
+                icutz.as_str(),
+                utc.as_str(),
+                "/var/db/timezone/zoneinfo/UTC",
+            ] {
                 check_path("file-read-data", p, false, &mut why);
             }
         }
@@ -503,13 +587,29 @@ fn check_file_policy(engine: Engine, pid: c_int) -> Vec<String> {
             ] {
                 check_path("file-read-data", p, true, &mut why);
             }
-            check_path("file-read-metadata", "/private/var/db/timezone/tz", true, &mut why);
+            check_path(
+                "file-read-metadata",
+                "/private/var/db/timezone/tz",
+                true,
+                &mut why,
+            );
 
             // Negative checks: metadata and existence probes outside allowlisted paths.
-            for p in ["/etc/passwd", "/private/etc/passwd", "/Users", "/private/tmp", non_utc.as_str()] {
+            for p in [
+                "/etc/passwd",
+                "/private/etc/passwd",
+                "/Users",
+                "/private/tmp",
+                non_utc.as_str(),
+            ] {
                 check_path("file-read-metadata", p, false, &mut why);
             }
-            for p in ["/etc/passwd", "/private/etc/passwd", "/Users", "/private/tmp"] {
+            for p in [
+                "/etc/passwd",
+                "/private/etc/passwd",
+                "/Users",
+                "/private/tmp",
+            ] {
                 check_path("file-test-existence", p, false, &mut why);
             }
         }
@@ -531,7 +631,11 @@ pub fn policy_shape(engine: Engine, pid: c_int, wait: Duration) -> Shape {
         }
         let now = Instant::now();
         if now >= t + wait {
-            return Shape::NotSandboxed { waited: now - t, samples, runnable: run };
+            return Shape::NotSandboxed {
+                waited: now - t,
+                samples,
+                runnable: run,
+            };
         }
         if now >= next_sample {
             if let Some(r) = sys::runnable(pid) {
@@ -555,7 +659,10 @@ pub fn policy_shape(engine: Engine, pid: c_int, wait: Duration) -> Shape {
         why.push(format!("policy allows {}", open.join(" ")));
     }
     if !unknown.is_empty() {
-        why.push(format!("sandbox_check does not answer for {}", unknown.join(" ")));
+        why.push(format!(
+            "sandbox_check does not answer for {}",
+            unknown.join(" ")
+        ));
     }
     why.extend(diff_numbers(
         "syscall-unix",
@@ -571,7 +678,11 @@ pub fn policy_shape(engine: Engine, pid: c_int, wait: Duration) -> Shape {
     if sys::probe_exit(pid) != ExitState::Running {
         return Shape::Bad("spare exited while its policy was checked".to_string());
     }
-    if why.is_empty() { Shape::Ok } else { Shape::Bad(why.join("; ")) }
+    if why.is_empty() {
+        Shape::Ok
+    } else {
+        Shape::Bad(why.join("; "))
+    }
 }
 
 pub struct Limits {
@@ -615,8 +726,15 @@ impl Limits {
 
     pub fn long(c: &Case) -> Limits {
         let n = Limits::normal(c);
-        let is_budget_tl = matches!(c.expect, Expectation::Exact { .. }) && c.outcome == Outcome::TimeLimit;
-        let is_sigxcpu = matches!(c.expect, Expectation::Signaled { signal: SIGXCPU, .. });
+        let is_budget_tl =
+            matches!(c.expect, Expectation::Exact { .. }) && c.outcome == Outcome::TimeLimit;
+        let is_sigxcpu = matches!(
+            c.expect,
+            Expectation::Signaled {
+                signal: SIGXCPU,
+                ..
+            }
+        );
         let mut args = n.args;
         if is_sigxcpu {
             return Limits {
@@ -631,7 +749,17 @@ impl Limits {
         if !is_budget_tl {
             args.extend(["--budget", "10"].map(String::from));
         }
-        args.extend(["--hard", "30", "--soft-wall", "29", "--cpu", if is_budget_tl { "3" } else { "60" }].map(String::from));
+        args.extend(
+            [
+                "--hard",
+                "30",
+                "--soft-wall",
+                "29",
+                "--cpu",
+                if is_budget_tl { "3" } else { "60" },
+            ]
+            .map(String::from),
+        );
         Limits {
             args,
             budget_s: if is_budget_tl { n.budget_s } else { 10.0 },
@@ -679,7 +807,8 @@ pub fn canary_check(c: &Case, run: &CanaryAttempt) -> Check {
         rec.line_ms.unwrap_or(f64::NAN),
         rec.reap_ms.unwrap_or(f64::NAN)
     );
-    let out_of_time = (rec.outcome != c.outcome && matches!(rec.outcome, Outcome::TimeLimit | Outcome::Deadline))
+    let out_of_time = (rec.outcome != c.outcome
+        && matches!(rec.outcome, Outcome::TimeLimit | Outcome::Deadline))
         || (c.outcome == Outcome::TimeLimit
             && matches!(c.expect, Expectation::Exact { .. })
             && rec.outcome == Outcome::TimeLimit
@@ -687,7 +816,11 @@ pub fn canary_check(c: &Case, run: &CanaryAttempt) -> Check {
             && rec.exit_code == Some(75));
     if out_of_time {
         why.push(format!("{timing}, expected {:?}", c.outcome));
-        return if why.len() > 1 { Check::Fail(why.join("; ")) } else { Check::OutOfTime(why.join("; ")) };
+        return if why.len() > 1 {
+            Check::Fail(why.join("; "))
+        } else {
+            Check::OutOfTime(why.join("; "))
+        };
     }
     if rec.outcome != c.outcome {
         why.push(format!("{timing}, expected {:?}", c.outcome));
@@ -695,11 +828,15 @@ pub fn canary_check(c: &Case, run: &CanaryAttempt) -> Check {
 
     // Enforce CPU-budget ceiling for BOTH JavaScript and Python budget time-limit cases.
     if c.outcome == Outcome::TimeLimit && matches!(c.expect, Expectation::Exact { .. }) {
-        let budget = c.args.windows(2).find(|w| w[0] == "--budget").and_then(|w| w[1].parse::<f64>().ok());
-        if let (Some(b), Some(cpu)) = (budget, rec.cpu_ms) {
-            if cpu > b * 1e3 + 1000.0 {
-                why.push(format!("{timing}: the {b} s CPU budget was not enforced"));
-            }
+        let budget = c
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--budget")
+            .and_then(|w| w[1].parse::<f64>().ok());
+        if let (Some(b), Some(cpu)) = (budget, rec.cpu_ms)
+            && cpu > b * 1e3 + 1000.0
+        {
+            why.push(format!("{timing}: the {b} s CPU budget was not enforced"));
         }
     }
 
@@ -731,7 +868,11 @@ pub fn canary_check(c: &Case, run: &CanaryAttempt) -> Check {
                 why.push("unexpected JSON line".to_string());
             }
         }
-        Expectation::Signaled { signal, reason_ns, reason_code } => {
+        Expectation::Signaled {
+            signal,
+            reason_ns,
+            reason_code,
+        } => {
             if rec.signal != Some(signal) {
                 why.push(format!("{timing}, expected signal {signal}"));
             }
@@ -743,14 +884,25 @@ pub fn canary_check(c: &Case, run: &CanaryAttempt) -> Check {
                 )),
             }
         }
-        Expectation::PythonSoftMemoryError { limit_bytes, max_bytes } => match &rec.line {
+        Expectation::PythonSoftMemoryError {
+            limit_bytes,
+            max_bytes,
+        } => match &rec.line {
             Some(line) => {
                 if line.result.ok {
                     why.push("expected result.ok=false".to_string());
                 }
-                match line.result.error.as_deref().and_then(|e| parse_monty_memory_error(e, limit_bytes)) {
+                match line
+                    .result
+                    .error
+                    .as_deref()
+                    .and_then(|e| parse_monty_memory_error(e, limit_bytes))
+                {
                     Some(n) if n > limit_bytes && n <= max_bytes => {}
-                    _ => why.push(format!("unexpected MemoryError text {:?}", line.result.error)),
+                    _ => why.push(format!(
+                        "unexpected MemoryError text {:?}",
+                        line.result.error
+                    )),
                 }
                 if !line.console.is_empty() {
                     why.push(format!("unexpected console {:?}", line.console));
@@ -759,13 +911,19 @@ pub fn canary_check(c: &Case, run: &CanaryAttempt) -> Check {
             None => why.push("no valid JSON line".to_string()),
         },
     }
-    if why.is_empty() { Check::Pass } else { Check::Fail(why.join("; ")) }
+    if why.is_empty() {
+        Check::Pass
+    } else {
+        Check::Fail(why.join("; "))
+    }
 }
 
 pub fn starved(run: &CanaryAttempt, lim: &Limits, strict: bool) -> Result<String, String> {
     let rec = &run.rec;
     let (samples, runnable) = match &run.shape {
-        Shape::NotSandboxed { samples, runnable, .. } => (*samples, *runnable),
+        Shape::NotSandboxed {
+            samples, runnable, ..
+        } => (*samples, *runnable),
         _ => (rec.samples, rec.runnable_samples),
     };
     let ev = format!(
@@ -783,19 +941,28 @@ pub fn starved(run: &CanaryAttempt, lim: &Limits, strict: bool) -> Result<String
         } else if cpu >= budget_ms + 500.0 {
             Some("more CPU than its budget")
         } else if rec.line_complete {
-            (rec.line_ms.unwrap_or(0.0) < lim.soft_s * 1e3).then_some("a time-limit line before the soft wall")
+            (rec.line_ms.unwrap_or(0.0) < lim.soft_s * 1e3)
+                .then_some("a time-limit line before the soft wall")
         } else if rec.exit_code == Some(75) {
-            (rec.reap_ms.unwrap_or(0.0) < lim.hard_s * 1e3).then_some("exit 75 before the hard deadline")
+            (rec.reap_ms.unwrap_or(0.0) < lim.hard_s * 1e3)
+                .then_some("exit 75 before the hard deadline")
         } else {
-            (cpu > 0.5 * rec.reap_ms.unwrap_or(0.0)).then_some("CPU for more than half of the wall time")
+            (cpu > 0.5 * rec.reap_ms.unwrap_or(0.0))
+                .then_some("CPU for more than half of the wall time")
         };
         if let Some(u) = used {
-            return Err(format!("not starved: the worker used {u} (cpu {cpu:.0} ms, budget {budget_ms:.0} ms); {ev}"));
+            return Err(format!(
+                "not starved: the worker used {u} (cpu {cpu:.0} ms, budget {budget_ms:.0} ms); {ev}"
+            ));
         }
     }
     let busy = run.idle.is_some_and(|i| i < 50.0);
     let waiting = samples > 0 && runnable * 2 >= samples;
-    let ok = if strict { busy && waiting } else { busy || waiting };
+    let ok = if strict {
+        busy && waiting
+    } else {
+        busy || waiting
+    };
     if ok {
         Ok(ev)
     } else {
@@ -847,7 +1014,13 @@ pub struct CanaryOptions {
     pub print_progress: bool,
 }
 
-fn canary_spare(engine: Engine, worker: &Path, c: &Case, wait: Duration, lim: &Limits) -> (RunRecord, Shape) {
+fn canary_spare(
+    engine: Engine,
+    worker: &Path,
+    c: &Case,
+    wait: Duration,
+    lim: &Limits,
+) -> (RunRecord, Shape) {
     match runner::spawn_worker(engine, worker, &lim.args) {
         Ok(ch) => {
             let pid = ch.id() as c_int;
@@ -860,22 +1033,46 @@ fn canary_spare(engine: Engine, worker: &Path, c: &Case, wait: Duration, lim: &L
                 return (rec, shape);
             }
             let mut slot = Some((ch, Instant::now()));
-            (runner::run_spare(engine, &mut slot, c.program.as_bytes(), lim.deadline), shape)
+            (
+                runner::run_spare(engine, &mut slot, c.program.as_bytes(), lim.deadline),
+                shape,
+            )
         }
         Err(e) => (RunRecord::launch_failed(e.to_string(), "write"), Shape::Ok),
     }
 }
 
-fn canary_run(engine: Engine, worker: &Path, c: &Case, mode: &str, wait: Duration, lim: &Limits) -> CanaryAttempt {
+fn canary_run(
+    engine: Engine,
+    worker: &Path,
+    c: &Case,
+    mode: &str,
+    wait: Duration,
+    lim: &Limits,
+) -> CanaryAttempt {
     let a = sys::host_ticks();
     let (rec, shape) = if mode == "spawn" {
-        (runner::run_spawn(engine, worker, &lim.args, c.program.as_bytes(), lim.deadline), Shape::Ok)
+        (
+            runner::run_spawn(
+                engine,
+                worker,
+                &lim.args,
+                c.program.as_bytes(),
+                lim.deadline,
+            ),
+            Shape::Ok,
+        )
     } else {
         canary_spare(engine, worker, c, wait, lim)
     };
-    CanaryAttempt { rec, shape, idle: sys::idle_pct(a, sys::host_ticks()) }
+    CanaryAttempt {
+        rec,
+        shape,
+        idle: sys::idle_pct(a, sys::host_ticks()),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn judge(
     engine: Engine,
     worker: &Path,
@@ -897,24 +1094,33 @@ fn judge(
             match starved(run, lim, strict_initial) {
                 Err(e) => (CanaryStatus::Failed, format!("{w}; {e}")),
                 Ok(ev) if *confirmed => (CanaryStatus::Starved, format!("{w}; starved: {ev}")),
-                Ok(ev) if !rerun => (CanaryStatus::Starved, format!("{w}; starved: {ev} (not re-run with long limits)")),
+                Ok(ev) if !rerun => (
+                    CanaryStatus::Starved,
+                    format!("{w}; starved: {ev} (not re-run with long limits)"),
+                ),
                 Ok(ev) => {
                     let long = Limits::long(c);
                     let r2 = canary_run(engine, worker, c, mode, Duration::from_millis(200), &long);
                     match canary_check(c, &r2) {
                         Check::Pass => {
                             *confirmed = true;
-                            (CanaryStatus::Starved, format!("{w}; starved: {ev}; passed with long limits"))
+                            (
+                                CanaryStatus::Starved,
+                                format!("{w}; starved: {ev}; passed with long limits"),
+                            )
                         }
-                        Check::Fail(w2) => {
-                            (CanaryStatus::Failed, format!("{w}; starved: {ev}; with long limits: {w2}"))
-                        }
+                        Check::Fail(w2) => (
+                            CanaryStatus::Failed,
+                            format!("{w}; starved: {ev}; with long limits: {w2}"),
+                        ),
                         Check::OutOfTime(w2) => match starved(&r2, &long, true) {
                             Ok(ev2) => {
                                 *confirmed = true;
                                 (
                                     CanaryStatus::Starved,
-                                    format!("{w}; starved: {ev}; with long limits still {w2}, starved: {ev2}"),
+                                    format!(
+                                        "{w}; starved: {ev}; with long limits still {w2}, starved: {ev2}"
+                                    ),
                                 )
                             }
                             Err(e2) => (
@@ -955,7 +1161,9 @@ fn dump_run(c: &Case, mode: &str, run: &CanaryAttempt) {
     let rec = &run.rec;
     let pol = match &run.shape {
         Shape::Ok => "ok".to_string(),
-        Shape::NotSandboxed { waited, .. } => format!("not sandboxed after {:.1} s", waited.as_secs_f64()),
+        Shape::NotSandboxed { waited, .. } => {
+            format!("not sandboxed after {:.1} s", waited.as_secs_f64())
+        }
         Shape::Bad(s) => s.clone(),
     };
     println!(
@@ -978,7 +1186,10 @@ pub fn run_canary(engine: Engine, worker: &Path, opts: &CanaryOptions) -> Canary
     }
     let cases = engine.cases();
     let idle_cases: Vec<&'static Case> = match opts.spare_idle {
-        Some(d) if !d.is_zero() => cases.iter().filter(|c| engine.idle_cases().contains(&c.name)).collect(),
+        Some(d) if !d.is_zero() => cases
+            .iter()
+            .filter(|c| engine.idle_cases().contains(&c.name))
+            .collect(),
         _ => Vec::new(),
     };
     let idle_dur = opts.spare_idle.unwrap_or_default();
@@ -986,7 +1197,9 @@ pub fn run_canary(engine: Engine, worker: &Path, opts: &CanaryOptions) -> Canary
         .iter()
         .map(|&c| {
             let w = worker.to_path_buf();
-            std::thread::spawn(move || canary_run(engine, &w, c, "spare", idle_dur, &Limits::normal(c)))
+            std::thread::spawn(move || {
+                canary_run(engine, &w, c, "spare", idle_dur, &Limits::normal(c))
+            })
         })
         .collect();
 
@@ -1002,13 +1215,24 @@ pub fn run_canary(engine: Engine, worker: &Path, opts: &CanaryOptions) -> Canary
                 if opts.dump {
                     dump_run(c, mode, &run);
                 }
-                let (v, why) = judge(engine, worker, c, mode, &run, &lim, &mut confirmed, failed == 0);
+                let (v, why) = judge(
+                    engine,
+                    worker,
+                    c,
+                    mode,
+                    &run,
+                    &lim,
+                    &mut confirmed,
+                    failed == 0,
+                );
                 let last = attempt == CANARY_ATTEMPTS || failed > 0;
                 if opts.print_progress {
                     match v {
                         CanaryStatus::Pass => println!("PASS {} {}", c.name, mode),
                         CanaryStatus::Failed => println!("FAIL {} {}: {}", c.name, mode, why),
-                        CanaryStatus::Starved if last => println!("FAIL-TIMING {} {}: {}", c.name, mode, why),
+                        CanaryStatus::Starved if last => {
+                            println!("FAIL-TIMING {} {}: {}", c.name, mode, why)
+                        }
                         CanaryStatus::Starved => println!("RETRY {} {}: {}", c.name, mode, why),
                     }
                 }
@@ -1038,7 +1262,16 @@ pub fn run_canary(engine: Engine, worker: &Path, opts: &CanaryOptions) -> Canary
         if opts.dump {
             dump_run(c, &mode, &run);
         }
-        let (v, why) = judge(engine, worker, c, &mode, &run, &Limits::normal(c), &mut false, false);
+        let (v, why) = judge(
+            engine,
+            worker,
+            c,
+            &mode,
+            &run,
+            &Limits::normal(c),
+            &mut false,
+            false,
+        );
         if opts.print_progress {
             match v {
                 CanaryStatus::Pass => println!("PASS {} {}", c.name, mode),
@@ -1052,7 +1285,12 @@ pub fn run_canary(engine: Engine, worker: &Path, opts: &CanaryOptions) -> Canary
             CanaryStatus::Starved => timing += 1,
             CanaryStatus::Failed => failed += 1,
         }
-        reports.push(CanaryCaseReport { name: c.name.to_string(), mode, status: v, detail: why });
+        reports.push(CanaryCaseReport {
+            name: c.name.to_string(),
+            mode,
+            status: v,
+            detail: why,
+        });
     }
 
     let status = if failed > 0 {
@@ -1062,5 +1300,13 @@ pub fn run_canary(engine: Engine, worker: &Path, opts: &CanaryOptions) -> Canary
     } else {
         CanaryStatus::Pass
     };
-    CanaryReport { engine, status, runs, failed, timing_only: timing, load1: sys::load1(), cases: reports }
+    CanaryReport {
+        engine,
+        status,
+        runs,
+        failed,
+        timing_only: timing,
+        load1: sys::load1(),
+        cases: reports,
+    }
 }

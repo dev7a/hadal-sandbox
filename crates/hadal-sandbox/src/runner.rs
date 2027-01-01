@@ -1,6 +1,7 @@
 //! Worker spawning, framed stdin/stdout I/O, deadline enforcement, exit-reason
 //! reading, and outcome classification.
 
+use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -8,10 +9,11 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::sys::{
-    self, EINTR, ETIMEDOUT, ExitState, PollFd, SIGKILL, SIGXCPU,
+use crate::sys::{self, EINTR, ETIMEDOUT, ExitState, PollFd, SIGKILL, SIGXCPU};
+use crate::{
+    Engine, FRAME_V2_MAGIC, MAX_LINE, MAX_PROGRAM, Outcome, RunRecord, WorkerLine,
+    validated_v2_payload_len,
 };
-use crate::{Engine, MAX_LINE, MAX_PROGRAM, Outcome, RunRecord, WorkerLine};
 
 const TASKPOLICY: &str = "/usr/sbin/taskpolicy";
 const KILL_GRACE: Duration = Duration::from_secs(10);
@@ -50,13 +52,41 @@ enum Writer {
     Thread(std::thread::JoinHandle<(ChildStdin, bool)>),
 }
 
-fn write_program(mut stdin: ChildStdin, program: &[u8]) -> Writer {
-    let mut frame = (program.len() as u32).to_le_bytes().to_vec();
+fn encode_v1_frame(program: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(4 + program.len());
+    frame.extend_from_slice(&(program.len() as u32).to_le_bytes());
     frame.extend_from_slice(program);
+    frame
+}
+
+fn encode_v2_frame(program: &[u8], files: &BTreeMap<String, String>) -> Option<Vec<u8>> {
+    let payload_len = validated_v2_payload_len(program, files)?;
+    let mut frame = Vec::with_capacity(8 + payload_len);
+    frame.extend_from_slice(&FRAME_V2_MAGIC.to_le_bytes());
+    frame.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    frame.extend_from_slice(&(program.len() as u32).to_le_bytes());
+    frame.extend_from_slice(program);
+    frame.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (name, body) in files {
+        frame.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        frame.extend_from_slice(name.as_bytes());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(body.as_bytes());
+    }
+    debug_assert_eq!(frame.len(), 8 + payload_len);
+    Some(frame)
+}
+
+fn write_frame(mut stdin: ChildStdin, frame: Vec<u8>) -> Writer {
+    sys::set_nosigpipe(stdin.as_raw_fd());
     if frame.len() <= 8192 {
         let ok = stdin.write_all(&frame).is_ok();
         Writer::Done(stdin, ok)
     } else {
+        // Multi-KB / multi-MB frames exceed macOS's 64 KiB pipe buffer, so write
+        // asynchronously while the caller polls stdout and enforces the deadline.
+        // The writer thread retains `stdin` until `drive_frame` reaps or kills the
+        // worker, unblocking any stalled write via EPIPE without closing stdin early.
         Writer::Thread(std::thread::spawn(move || {
             let ok = stdin.write_all(&frame).is_ok();
             (stdin, ok)
@@ -86,16 +116,16 @@ pub fn classify_outcome(rec: &RunRecord, engine: Engine) -> Outcome {
     if rec.line_overflow {
         return Outcome::LineOverflow;
     }
-    if let Some(line) = &rec.line {
-        if rec.exit_code == Some(0) {
-            return if line.timed_out {
-                Outcome::TimeLimit
-            } else if line.result.ok {
-                Outcome::Ok
-            } else {
-                Outcome::ProgramError
-            };
-        }
+    if let Some(line) = &rec.line
+        && rec.exit_code == Some(0)
+    {
+        return if line.timed_out {
+            Outcome::TimeLimit
+        } else if line.result.ok {
+            Outcome::Ok
+        } else {
+            Outcome::ProgramError
+        };
     }
     if rec.killed_by_host {
         return Outcome::Deadline;
@@ -119,7 +149,7 @@ pub fn classify_outcome(rec: &RunRecord, engine: Engine) -> Outcome {
     }
     match rec.exit_code {
         Some(75) => Outcome::TimeLimit,
-        Some(71 | 72 | 73) => Outcome::SandboxFailed,
+        Some(71..=73) => Outcome::SandboxFailed,
         Some(74) => Outcome::InputClosed,
         Some(64) => Outcome::UsageError,
         Some(65) if engine == Engine::Python => Outcome::MemoryLimit,
@@ -133,15 +163,26 @@ pub fn classify_outcome(rec: &RunRecord, engine: Engine) -> Outcome {
 /// exit reason before reaping, and classifying the outcome.
 pub fn drive(
     engine: Engine,
-    mut child: Child,
+    child: Child,
     program: &[u8],
+    t0: Instant,
+    deadline: Instant,
+    rec: RunRecord,
+) -> RunRecord {
+    drive_frame(engine, child, encode_v1_frame(program), t0, deadline, rec)
+}
+
+fn drive_frame(
+    engine: Engine,
+    mut child: Child,
+    frame: Vec<u8>,
     t0: Instant,
     deadline: Instant,
     mut rec: RunRecord,
 ) -> RunRecord {
     let pid = child.id() as c_int;
     rec.worker_pid = Some(pid);
-    let (mut stdin, mut writer) = match write_program(child.stdin.take().expect("stdin"), program) {
+    let (mut stdin, mut writer) = match write_frame(child.stdin.take().expect("stdin"), frame) {
         Writer::Done(s, ok) => {
             rec.stdin_write_failed = !ok;
             (Some(s), None)
@@ -166,8 +207,13 @@ pub fn drive(
             }
             next_sample = now + SAMPLE_EVERY;
         }
-        let wait = ((deadline.min(next_sample) - now).as_micros() / 1000 + 1).min(i32::MAX as u128) as c_int;
-        let mut p = PollFd { fd, events: 0x1, revents: 0 };
+        let wait = ((deadline.min(next_sample) - now).as_micros() / 1000 + 1).min(i32::MAX as u128)
+            as c_int;
+        let mut p = PollFd {
+            fd,
+            events: 0x1,
+            revents: 0,
+        };
         let n = unsafe { sys::poll(&mut p, 1, wait) };
         if n == 0 || (n < 0 && sys::errno() == EINTR) {
             continue;
@@ -230,13 +276,12 @@ pub fn drive(
     // Keep stdin open until the worker exits so its watcher cannot exit 74
     // ahead of a host SIGKILL.
     drop(stdin.take());
-    if state != ExitState::Running {
-        if let Some(h) = writer.take() {
-            if let Ok((s, ok)) = h.join() {
-                rec.stdin_write_failed = !ok;
-                drop(s);
-            }
-        }
+    if state != ExitState::Running
+        && let Some(h) = writer.take()
+        && let Ok((s, ok)) = h.join()
+    {
+        rec.stdin_write_failed = !ok;
+        drop(s);
     }
 
     if rec.line_complete {
@@ -283,9 +328,12 @@ pub fn drive(
 
     rec.killed_by_host = rec.host_sent_kill
         && rec.signal == Some(SIGKILL)
-        && rec.reason.map_or(true, |r| r.ns == 2 && r.code == 9);
+        && rec.reason.is_none_or(|r| r.ns == 2 && r.code == 9);
     rec.outcome = classify_outcome(&rec, engine);
-    if matches!(rec.outcome, Outcome::ProgramTooLarge | Outcome::LaunchFailed) {
+    if matches!(
+        rec.outcome,
+        Outcome::ProgramTooLarge | Outcome::LaunchFailed
+    ) {
         rec.worker_pid = None;
     }
     if rec.outcome == Outcome::LaunchFailed {
@@ -296,13 +344,52 @@ pub fn drive(
 }
 
 /// Runs a program in a freshly spawned worker.
-pub fn run_spawn(engine: Engine, worker: &Path, extra: &[String], program: &[u8], deadline: Duration) -> RunRecord {
+pub fn run_spawn(
+    engine: Engine,
+    worker: &Path,
+    extra: &[String],
+    program: &[u8],
+    deadline: Duration,
+) -> RunRecord {
     if program.len() > MAX_PROGRAM {
         return RunRecord::program_too_large("spawn", None);
     }
     let t0 = Instant::now();
     match spawn_worker(engine, worker, extra) {
-        Ok(child) => drive(engine, child, program, t0, t0 + deadline, RunRecord::new("spawn")),
+        Ok(child) => drive(
+            engine,
+            child,
+            program,
+            t0,
+            t0 + deadline,
+            RunRecord::new("spawn"),
+        ),
+        Err(e) => RunRecord::launch_failed(e.to_string(), "spawn"),
+    }
+}
+
+/// Runs a program with read-only `files` (v2 framing) in a freshly spawned worker.
+pub fn run_spawn_with_files(
+    engine: Engine,
+    worker: &Path,
+    extra: &[String],
+    program: &[u8],
+    files: &BTreeMap<String, String>,
+    deadline: Duration,
+) -> RunRecord {
+    let Some(frame) = encode_v2_frame(program, files) else {
+        return RunRecord::program_too_large("spawn", None);
+    };
+    let t0 = Instant::now();
+    match spawn_worker(engine, worker, extra) {
+        Ok(child) => drive_frame(
+            engine,
+            child,
+            frame,
+            t0,
+            t0 + deadline,
+            RunRecord::new("spawn"),
+        ),
         Err(e) => RunRecord::launch_failed(e.to_string(), "spawn"),
     }
 }
@@ -329,9 +416,33 @@ pub fn run_spare(
     drive(engine, child, program, t0, t0 + deadline, rec)
 }
 
+/// Runs a program with read-only `files` (v2 framing) on a pre-spawned spare
+/// worker. If `program`, `files`, or the encoded v2 payload exceeds its limit,
+/// the spare is left untouched.
+pub fn run_spare_with_files(
+    engine: Engine,
+    spare: &mut Option<(Child, Instant)>,
+    program: &[u8],
+    files: &BTreeMap<String, String>,
+    deadline: Duration,
+) -> RunRecord {
+    let spare_pid = spare.as_ref().map(|(c, _)| c.id() as i32);
+    let Some(frame) = encode_v2_frame(program, files) else {
+        return RunRecord::program_too_large("write", spare_pid);
+    };
+    let Some((child, spawned_at)) = spare.take() else {
+        return RunRecord::launch_failed("no spare available".into(), "write");
+    };
+    let t0 = Instant::now();
+    let mut rec = RunRecord::new("write");
+    rec.spawn_to_write_ms = Some(ms(t0.saturating_duration_since(spawned_at)));
+    rec.spare_pid = spare_pid;
+    drive_frame(engine, child, frame, t0, t0 + deadline, rec)
+}
+
 /// Retires an unused spare cleanly: closes stdin (exit 74), kills if still alive
-/// after 2 s, and reaps.
-pub fn retire(mut child: Child) {
+/// after 2 s, and reaps, returning its exit code if it exited normally.
+pub(crate) fn retire_status(mut child: Child) -> Option<i32> {
     drop(child.stdin.take());
     let pid = child.id() as c_int;
     let mut state = sys::wait_exit(pid, Instant::now() + Duration::from_secs(2));
@@ -340,6 +451,17 @@ pub fn retire(mut child: Child) {
         state = sys::wait_exit(pid, Instant::now() + KILL_GRACE);
     }
     if state == ExitState::Zombie {
-        let _ = sys::reap(pid);
+        sys::reap(pid).ok().and_then(|(st, _)| {
+            let sig = st & 0x7f;
+            (sig == 0).then_some((st >> 8) & 0xff)
+        })
+    } else {
+        None
     }
+}
+
+/// Retires an unused spare cleanly: closes stdin (exit 74), kills if still alive
+/// after 2 s, and reaps.
+pub fn retire(child: Child) {
+    let _ = retire_status(child);
 }

@@ -1,7 +1,7 @@
 //! Pre-spawned spare worker pool with synchronized lifecycle, proactive
 //! timer-based idle retirement, and automatic replacement.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_int;
 use std::path::PathBuf;
 use std::process::Child;
@@ -56,7 +56,12 @@ pub struct SparePool {
 }
 
 impl SparePool {
-    pub fn new(engine: Engine, worker: PathBuf, extra_args: Vec<String>, config: PoolConfig) -> Self {
+    pub fn new(
+        engine: Engine,
+        worker: PathBuf,
+        extra_args: Vec<String>,
+        config: PoolConfig,
+    ) -> Self {
         let inner = Arc::new(Inner {
             engine,
             worker,
@@ -124,13 +129,52 @@ impl SparePool {
             let mut slot = Some(spare);
             runner::run_spare(self.inner.engine, &mut slot, program, deadline)
         } else {
-            runner::run_spawn(self.inner.engine, &self.inner.worker, &self.inner.extra_args, program, deadline)
+            runner::run_spawn(
+                self.inner.engine,
+                &self.inner.worker,
+                &self.inner.extra_args,
+                program,
+                deadline,
+            )
+        }
+    }
+
+    /// Executes `program` with read-only `files` (v2 framing, always binding
+    /// `FILES` in the worker even when `files` is empty) using a warm spare
+    /// when available, falling back to a fresh spawn if the pool is temporarily
+    /// empty.
+    pub fn run_with_files(
+        &self,
+        program: &[u8],
+        files: &BTreeMap<String, String>,
+        deadline: Duration,
+    ) -> RunRecord {
+        if crate::validated_v2_payload_len(program, files).is_none() {
+            return RunRecord::program_too_large("write", None);
+        }
+        if let Some(spare) = self.take_spare() {
+            let mut slot = Some(spare);
+            runner::run_spare_with_files(self.inner.engine, &mut slot, program, files, deadline)
+        } else {
+            runner::run_spawn_with_files(
+                self.inner.engine,
+                &self.inner.worker,
+                &self.inner.extra_args,
+                program,
+                files,
+                deadline,
+            )
         }
     }
 
     /// Number of spares currently queued in the pool.
     pub fn len(&self) -> usize {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).spares.len()
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spares
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -158,7 +202,7 @@ fn maintainer_loop(inner: Arc<Inner>) {
         {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                to_retire.extend(st.retire_queue.drain(..));
+                to_retire.append(&mut st.retire_queue);
                 if st.closed {
                     to_retire.extend(st.spares.drain(..).map(|(c, _)| c));
                     break;
@@ -196,7 +240,10 @@ fn maintainer_loop(inner: Arc<Inner>) {
                 }
 
                 let next_expiry = st.spares.front().map(|(_, spawned)| {
-                    inner.config.max_idle_age.saturating_sub(now.saturating_duration_since(*spawned))
+                    inner
+                        .config
+                        .max_idle_age
+                        .saturating_sub(now.saturating_duration_since(*spawned))
                 });
                 let wait = match (next_expiry, backoff_remaining) {
                     (Some(a), Some(b)) => Some(a.min(b)),
@@ -207,7 +254,10 @@ fn maintainer_loop(inner: Arc<Inner>) {
                 match wait {
                     Some(d) => {
                         let poll = d.min(LIVENESS_POLL_CAP);
-                        let (guard, _) = inner.cv.wait_timeout(st, poll).unwrap_or_else(|e| e.into_inner());
+                        let (guard, _) = inner
+                            .cv
+                            .wait_timeout(st, poll)
+                            .unwrap_or_else(|e| e.into_inner());
                         st = guard;
                     }
                     None => {
@@ -262,7 +312,7 @@ fn maintainer_loop(inner: Arc<Inner>) {
             let rem: Vec<Child> = {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 let mut v: Vec<Child> = st.spares.drain(..).map(|(c, _)| c).collect();
-                v.extend(st.retire_queue.drain(..));
+                v.append(&mut st.retire_queue);
                 v
             };
             if !rem.is_empty() {
@@ -279,7 +329,7 @@ impl Drop for SparePool {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
             let mut v: Vec<Child> = st.spares.drain(..).map(|(c, _)| c).collect();
-            v.extend(st.retire_queue.drain(..));
+            v.append(&mut st.retire_queue);
             self.inner.cv.notify_all();
             v
         };
@@ -292,7 +342,7 @@ impl Drop for SparePool {
         let rem: Vec<Child> = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut v: Vec<Child> = st.spares.drain(..).map(|(c, _)| c).collect();
-            v.extend(st.retire_queue.drain(..));
+            v.append(&mut st.retire_queue);
             v
         };
         if !rem.is_empty() {
@@ -313,7 +363,10 @@ mod tests {
                 engine: Engine::Python,
                 worker: PathBuf::from("/nonexistent/hadal-sandbox-worker"),
                 extra_args: Vec::new(),
-                config: PoolConfig { capacity: 2, max_idle_age: Duration::from_secs(60) },
+                config: PoolConfig {
+                    capacity: 2,
+                    max_idle_age: Duration::from_secs(60),
+                },
                 state: Mutex::new(PoolState {
                     closed: false,
                     spares: VecDeque::new(),
@@ -327,7 +380,11 @@ mod tests {
         for _ in 0..5 {
             assert!(pool.take_spare().is_none());
             let st = pool.inner.state.lock().unwrap();
-            assert_eq!(st.retry_after, Some(deadline), "take_spare must preserve active retry_after");
+            assert_eq!(
+                st.retry_after,
+                Some(deadline),
+                "take_spare must preserve active retry_after"
+            );
         }
     }
 }
